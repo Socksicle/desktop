@@ -6,6 +6,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
@@ -240,7 +241,7 @@ async def async_direct_quic_ping(host: str, port: int, timeout: float = 2.0) -> 
         data = await asyncio.wait_for(proto.future, timeout=timeout)
         if data:
             return (time.monotonic() - start) * 1000
-    except Exception as e:
+    except (OSError, asyncio.TimeoutError, TimeoutError, ValueError, RuntimeError) as e:
         log.debug("Async direct QUIC ping to %s:%s failed: %s", host, port, e)
     finally:
         if transport:
@@ -255,7 +256,7 @@ async def async_direct_tcp_ping(host: str, port: int, timeout: float = 2.0) -> f
         if res.quality != ProbeQuality.FAILED and res.transport_rtt_ms >= 0:
             return res.transport_rtt_ms
         return None
-    except Exception as e:
+    except (OSError, asyncio.TimeoutError, TimeoutError, ValueError, RuntimeError) as e:
         log.debug("Async direct TCP ping to %s:%s failed: %s", host, port, e)
         return None
 
@@ -277,11 +278,8 @@ async def async_direct_http_ping(
                 asyncio.open_connection(host, int(port)),
                 timeout=timeout
             )
-        except (OSError, asyncio.TimeoutError) as e:
+        except (OSError, asyncio.TimeoutError, TimeoutError, ValueError, TypeError, RuntimeError) as e:
             log.debug("Async direct HTTP ping to %s:%s failed: %s", host, port, e)
-            return None
-        except Exception as e:
-            log.debug("Async direct HTTP ping to %s:%s unexpected failure: %s", host, port, e)
             return None
 
         sock = writer.get_extra_info("socket")
@@ -328,7 +326,7 @@ async def async_socks5_proxy_ready(port: int, timeout: float = 0.5) -> bool:
         await writer.drain()
         resp = await asyncio.wait_for(reader.readexactly(2), timeout=timeout)
         return resp == b"\x05\x00"
-    except Exception as e:
+    except (OSError, asyncio.TimeoutError, TimeoutError, EOFError, ValueError, TypeError, RuntimeError) as e:
         log.debug("Async SOCKS5 proxy probe on port %s failed: %s", port, e)
         return False
     finally:
@@ -413,7 +411,7 @@ async def async_http_ping_via_socks5_once(
                     break
             if success:
                 return (time.monotonic() - start) * 1000
-        except Exception as e:
+        except (OSError, asyncio.TimeoutError, TimeoutError, EOFError, ValueError, TypeError, RuntimeError) as e:
             log.debug("Async SOCKS5 ping to %s via %s failed: %s", host, probe_host, e)
         finally:
             if writer:
@@ -458,7 +456,7 @@ async def async_tcp_connect_ping_via_socks5(
             return None
 
         return (time.monotonic() - start) * 1000
-    except Exception as e:
+    except (OSError, asyncio.TimeoutError, TimeoutError, EOFError, ValueError, TypeError, RuntimeError) as e:
         log.debug("Async SOCKS5 TCP ping to %s failed: %s", host, e)
         return None
     finally:
@@ -534,7 +532,7 @@ async def async_ping_server_job(
             ms = await asyncio.wait_for(_run_probe(), timeout=eff_timeout)
         except (asyncio.TimeoutError, TimeoutError):
             ms = None
-    except Exception as e:
+    except (OSError, asyncio.TimeoutError, TimeoutError, EOFError, ValueError, TypeError, RuntimeError) as e:
         log.debug("Async ping server (%s:%s) error: %s", host, port, e)
         ms = None
 
@@ -604,7 +602,8 @@ class AsyncBatchPingJob(QRunnable):
 
     def __init__(self, servers, callback, method=DEFAULT_PING_METHOD,
                  socks5_port=None, concurrency=DEFAULT_PING_CONCURRENCY,
-                 timeout=None, url=None):
+                 timeout=None, url=None,
+                 cancel_event: threading.Event | None = None):
         super().__init__()
         self.servers = list(servers)
         self.callback = callback
@@ -613,9 +612,12 @@ class AsyncBatchPingJob(QRunnable):
         self.concurrency = concurrency
         self.timeout = timeout
         self.url = url
+        self.cancel_event = cancel_event
 
     def run(self):
         if not self.servers:
+            return
+        if self.cancel_event is not None and self.cancel_event.is_set():
             return
         try:
             loop = asyncio.new_event_loop()
@@ -648,7 +650,9 @@ class AsyncBatchPingJob(QRunnable):
 class ProxyPingJob(QRunnable):
     """Ping the active connection through its local SOCKS5 proxy off the GUI thread."""
 
-    def __init__(self, host, port, callback, method=DEFAULT_PING_METHOD, timeout=None, url=None):
+    def __init__(self, host, port, callback, method=DEFAULT_PING_METHOD,
+                 timeout=None, url=None,
+                 cancel_event: threading.Event | None = None):
         super().__init__()
         self.host = host
         self.port = port
@@ -656,11 +660,16 @@ class ProxyPingJob(QRunnable):
         self.method = method
         self.timeout = timeout
         self.url = url
+        self.cancel_event = cancel_event
 
     def run(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return
         try:
             ms = ping_via_socks5(self.host, self.port, self.method, timeout=self.timeout, url=self.url)
-        except Exception as e:
+        except (OSError, ValueError, TypeError, RuntimeError, TimeoutError) as e:
             log.debug("Proxy ping on port %s raised: %s", self.port, e)
             ms = None
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return
         self.callback(ms)

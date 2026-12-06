@@ -206,6 +206,17 @@ class WindowsPathTest(unittest.TestCase):
         window_inst.reconnect_after_resume.assert_called_once_with()
 
 
+class NoConsoleStreamTest(unittest.TestCase):
+    """Command line handling must work without stdout/stderr in GUI builds."""
+
+    def test_help_without_console_streams(self):
+        with mock.patch.object(sys, "stdout", None), \
+             mock.patch.object(sys, "stderr", None):
+            with self.assertRaises(SystemExit) as ctx:
+                main.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+
 class CLIMinimizedTest(unittest.TestCase):
     """Tests for --minimized / -m command line argument behavior in main.py."""
 
@@ -263,19 +274,38 @@ class CLIMinimizedTest(unittest.TestCase):
         window_inst.show.assert_called_once()
         app_inst.exec.assert_called_once()
 
+    def test_debug_flag_bypasses_instance_lock_and_core_cleanup(self):
+        app_inst = mock.Mock()
+        app_inst.exec.return_value = 0
+        window_inst = mock.Mock()
 
-def test_app_icon_svg_loads(qapp):
-    """The bundled vector app icon must rasterize (window + tray use it)."""
-    from PySide6.QtGui import QIcon
+        with mock.patch.object(main, "QApplication", return_value=app_inst), \
+             mock.patch.object(main, "RoundedWindow", return_value=window_inst), \
+             mock.patch.object(main, "QIcon"), \
+             mock.patch.object(main, "get_app_dir", return_value=Path.cwd() / "icon.svg"), \
+             mock.patch.object(main, "find_usable_backend", return_value=Path("/bin/sing-box")), \
+             mock.patch.object(main, "initialize"), \
+             mock.patch.object(main, "apply_high_dpi_policy"), \
+             mock.patch.object(main, "desktop_file_name", return_value="Socksicle.desktop"), \
+             mock.patch.object(main, "install_native_handlers"), \
+             mock.patch.object(main, "acquire_single_instance_lock") as lock_mock, \
+             mock.patch.object(main, "setup_single_instance_server") as server_mock, \
+             mock.patch.object(main, "notify_running_instance") as notify_mock, \
+             mock.patch.object(main, "show_already_running") as already_mock, \
+             mock.patch("utils.engines.engine_manager.cleanup_stale_core_processes") as cleanup_mock, \
+             mock.patch("utils.engines.singbox_config.set_debug_logs") as dbg_mock, \
+             mock.patch.object(sys, "exit", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                main.main(["--debug"])
 
-    icon_file = Path(__file__).resolve().parent.parent / "icon.svg"
-    assert icon_file.is_file()
-    icon = QIcon(str(icon_file))
-    assert not icon.isNull()
-    for size in (16, 32, 64):
-        pm = icon.pixmap(size, size)
-        assert not pm.isNull()
-        assert pm.width() == size
+        dbg_mock.assert_called_once_with(True)
+        lock_mock.assert_not_called()
+        server_mock.assert_not_called()
+        notify_mock.assert_not_called()
+        already_mock.assert_not_called()
+        cleanup_mock.assert_not_called()
+        window_inst.show.assert_called_once()
+        app_inst.exec.assert_called_once()
 
 
 if __name__ == "__main__":

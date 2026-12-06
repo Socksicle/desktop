@@ -51,7 +51,7 @@ def test_settings_screen_hub_layout_navigation_and_live_values():
 
     # 2. Live values and badges
     assert screen.hub_row_ping.subtitle_text == "HTTP-HEAD, 3 сек, Цифры"
-    assert screen.hub_row_connection.subtitle_text == "2080, Kill Switch, xray"
+    assert screen.hub_row_connection.subtitle_text == "2080"
     assert screen.hub_row_connection.badge_lbl.isHidden() is True
 
     screen._emit_setting("ping_method", "thp")
@@ -63,14 +63,11 @@ def test_settings_screen_hub_layout_navigation_and_live_values():
     screen._emit_setting("tun_mode", False)
     assert screen.hub_row_connection.badge_lbl.isHidden() is True
 
-    screen._emit_setting("killswitch", False)
-    assert screen.hub_row_connection.subtitle_text == "2080, xray"
-
     screen._emit_setting("engine", "sing-box")
-    assert screen.hub_row_connection.subtitle_text == "2080, sing-box"
+    assert screen.hub_row_connection.subtitle_text == "2080"
 
     screen._emit_setting("local_port", 3080)
-    assert screen.hub_row_connection.subtitle_text == "3080, sing-box"
+    assert screen.hub_row_connection.subtitle_text == "3080"
 
     # 3. Hub navigation: initial state, enter section, back button, escape key
     assert screen.card_hub.isHidden() is False
@@ -176,16 +173,17 @@ def test_connection_section_engine_and_dns_combos():
     screen.show()
     screen.open_section("connection", "Connection")
 
-    # Available engines
-    values = [screen.engine_combo.itemData(i) for i in range(screen.engine_combo.count())]
-    assert values == ["auto", "sing-box", "xray"]
+    # Engine combo is hidden; engine is fixed to auto
+    assert screen.engine_combo is None
+    assert screen.settings["engine"] == "auto"
+    assert screen.hub_row_connection.subtitle_text == "1080"
 
-    # Unknown engine heals to auto
+    # Any engine setting heals/locks to auto
     settings2 = {"theme_preset": "lavender", "engine": "unknown"}
     screen2 = SettingsScreen(settings2, theme)
     screen2.open_section("connection", "Connection")
     assert settings2["engine"] == "auto"
-    assert screen2.engine_combo.currentData() == "auto"
+    assert screen2.engine_combo is None
 
     # DNS combo updates custom_dns
     emitted = []
@@ -234,6 +232,12 @@ def test_settings_architecture_lazy_build_and_option_keys():
     assert screen.sw_show_flags is None
     assert screen._built_sections == set()
 
+    # apply_theme does not query dynamic swatches when appearance is not built
+    calls = []
+    screen._get_dynamic_swatch_colors = lambda *a, **k: calls.append(1)
+    screen.apply_theme(M3Theme(preset_key="ocean"))
+    assert len(calls) == 0
+
     screen.open_section("ping", "Пинг")
     assert "ping" in screen._built_sections
     assert screen.group_ping_display is not None
@@ -247,7 +251,7 @@ def test_settings_architecture_lazy_build_and_option_keys():
 
     # Option keys unique & ping methods match
     assert DEFAULT_PING_METHOD in [key for key, _, _ in opt.PING_METHOD_OPTIONS]
-    for table in (opt.ENGINE_OPTIONS, opt.DNS_OPTIONS, opt.USER_AGENT_OPTIONS):
+    for table in (opt.DNS_OPTIONS, opt.USER_AGENT_OPTIONS):
         keys = [key for key, _ in table]
         assert len(keys) == len(set(keys))
     swatches = [key for key, _, _, _ in opt.THEME_SWATCHES]
@@ -299,20 +303,30 @@ def test_appearance_section_theme_spec_and_swatches(monkeypatch):
     assert emitted_cancel == []
 
 
+def test_appearance_scale_control_persists_value():
+    theme = M3Theme(preset_key="lavender")
+    settings = {"theme_preset": "lavender", "scale": 1.5}
+    screen = SettingsScreen(settings, theme)
+    screen.show()
+    screen.open_section("appearance", "Appearance")
+
+    assert screen.scale_combo.currentData() == "1.5"
+    screen.scale_combo.setCurrentIndex(screen.scale_combo.findData("2.0"))
+    assert settings["scale"] == "2.0"
+
+
 def test_tunnel_section_controls_and_saved_values():
     theme = M3Theme(preset_key="lavender")
     settings = {"theme_preset": "lavender"}
     screen = SettingsScreen(settings, theme)
     screen.show()
 
-    assert screen.sw_block_udp is None
     assert screen.sw_tls_fragment is None
     assert screen.sw_mux is None
     assert screen.mux_settings is None
 
     screen.open_section("tunnel", "Tunnel")
     assert screen.card_tunnel.isHidden() is False
-    assert screen.sw_block_udp is not None
     assert screen.sw_tls_fragment is not None
     assert screen.sw_mux is not None
     assert screen.mux_settings is not None
@@ -322,11 +336,6 @@ def test_tunnel_section_controls_and_saved_values():
 
     emitted = []
     screen.settingChanged.connect(lambda k, v: emitted.append((k, v)))
-
-    # Toggle block UDP
-    screen.sw_block_udp.toggled.emit(True)
-    assert ("block_udp", True) in emitted
-    assert screen.settings["block_udp"] is True
 
     # Toggle tls fragment
     screen.sw_tls_fragment.toggled.emit(True)
@@ -417,3 +426,7 @@ def test_subscription_section_and_user_agent_presets(monkeypatch):
     monkeypatch.setattr(pu, "is_windows", lambda: False)
     monkeypatch.setattr(pu, "is_linux", lambda: True)
     assert pu.get_socksicle_user_agent() == "socksicle/1.2.3/linux"
+
+
+
+

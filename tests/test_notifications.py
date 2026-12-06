@@ -39,7 +39,7 @@ def test_notification_manager_all_types_enabled():
 
     assert manager.notify_connected("1.2.3.4", flag="🇩🇪") is True
     assert tray_mock.notify.call_count == 3
-    assert "1.2.3.4" in tray_mock.notify.call_args[0][0]
+    assert "1.2.3.4" in tray_mock.notify.call_args[0][1]
 
     assert manager.notify_connected("1.2.3.4", flag="") is True
     assert tray_mock.notify.call_count == 4
@@ -148,7 +148,7 @@ def test_settings_screen_notifications_hub_and_navigation():
     # 1. HubRow verification
     assert hasattr(screen, "hub_row_notifications")
     assert screen.hub_row_notifications.position == "middle"
-    assert screen.hub_row_notifications.role == "warning"
+    assert screen.hub_row_notifications.role == "primary"
     assert screen.hub_row_notifications.icon_name == "hub_notifications"
     assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_on")
 
@@ -169,7 +169,6 @@ def test_settings_screen_notifications_hub_and_navigation():
     assert screen.sw_notif_connection_error.isChecked() is True
     assert screen.sw_notif_sub_updated.isChecked() is True
     assert screen.sw_notif_sub_error.isChecked() is True
-    assert screen.sw_notif_killswitch.isChecked() is True
     assert screen.sw_notif_tray_minimized.isChecked() is True
     assert screen.notif_types_box.isEnabled() is True
 
@@ -197,7 +196,7 @@ def test_settings_screen_notifications_toggles_and_live_values():
     screen.sw_notif_connecting.toggled.emit(False)
     assert ("notify_connecting", False) in emitted
     assert screen.settings["notify_connecting"] is False
-    assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_count").format(enabled=7, total=8)
+    assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_count").format(enabled=6, total=7)
 
     # Master switch toggled off turns off all child toggles and updates subtitle
     screen.sw_notif_master.toggled.emit(False)
@@ -215,7 +214,7 @@ def test_settings_screen_notifications_toggles_and_live_values():
     assert screen.sw_notif_master.isChecked() is True
     assert screen.sw_notif_connected.isChecked() is True
     assert screen.sw_notif_connecting.isChecked() is False
-    assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_count").format(enabled=1, total=8)
+    assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_count").format(enabled=1, total=7)
 
     # Master switch turned off turns all off again
     screen.sw_notif_master.toggled.emit(False)
@@ -231,6 +230,26 @@ def test_settings_screen_notifications_toggles_and_live_values():
     assert screen.sw_notif_connection_error.isChecked() is True
     assert screen.sw_notif_sub_updated.isChecked() is True
     assert screen.sw_notif_sub_error.isChecked() is True
-    assert screen.sw_notif_killswitch.isChecked() is True
     assert screen.sw_notif_tray_minimized.isChecked() is True
     assert screen.hub_row_notifications.subtitle_text == tr("set.notify_status_on")
+
+
+def test_sub_update_failed_modal_suppression(qapp, monkeypatch):
+    from ui.main_window import RoundedWindow
+    from ui.message_box import MessageBox
+    monkeypatch.setattr("ui.main_window.RoundedWindow._ensure_backend", lambda self: True)
+    win = RoundedWindow()
+
+    msg_mock = mock.MagicMock()
+    monkeypatch.setattr(MessageBox, "warning", msg_mock)
+
+    # 1. Background failure (_refreshing_key is None): MessageBox.warning MUST NOT be called
+    win._refreshing_key = None
+    win._on_sub_update_failed("AutoSub", "https://example.com/sub", "404 Not Found")
+    assert msg_mock.call_count == 0
+
+    # 2. Manual failure (_refreshing_key is set): MessageBox.warning IS called
+    win._refreshing_key = "ManualSub"
+    win._on_sub_update_failed("ManualSub", "https://example.com/sub", "404 Not Found")
+    assert msg_mock.call_count == 1
+    assert "ManualSub" in msg_mock.call_args[0][2]

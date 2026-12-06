@@ -1,12 +1,11 @@
-"""TwinSock v3 — local obfuscation layer for secret fields in JSON configs."""
+"""TwinSock v3 - local obfuscation layer for secret fields in JSON configs."""
 import base64
 import binascii
+from functools import lru_cache
 import hashlib
 import json
 import logging
-import os
 import secrets
-import threading
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -16,7 +15,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 log = logging.getLogger(__name__)
 
 TOKEN_VERSION_CURRENT = 0x03
-VERSION = "twscore-v0.7-t1"
+VERSION = "twscore-v0.8"
 
 TOKEN_PREFIX_CURRENT = "tws3."
 TOKEN_PREFIXES = (TOKEN_PREFIX_CURRENT,)
@@ -25,14 +24,11 @@ SHARE_SCHEME_CURRENT = "tws3://"
 SHARE_SCHEMES = (SHARE_SCHEME_CURRENT,)
 
 SECRET_FIELDS = ("key", "password", "uuid", "public_key", "obfs_password")
-_EAR_FIELDS = SECRET_FIELDS + ("url",)
 
 _VAULT_APP_SECRET = b"socksicle::tws::vault::portable-v1"
 
 SALT_VAULT = hashlib.sha256(b"socksicle::tws::v3::salt::vault").digest()
 SALT_SHARE = hashlib.sha256(b"socksicle::tws::v3::salt::share").digest()
-
-_lock = threading.Lock()
 
 
 class VaultError(Exception):
@@ -50,6 +46,7 @@ def _derive_key_v3(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> by
     ).derive(ikm)
 
 
+@lru_cache(maxsize=16)
 def _field_key(purpose: str) -> bytes:
     return _derive_key_v3(
         _VAULT_APP_SECRET,
@@ -58,6 +55,7 @@ def _field_key(purpose: str) -> bytes:
     )
 
 
+@lru_cache(maxsize=32)
 def _share_derived_key(key: str) -> bytes:
     try:
         d = _b64url_decode(key)
@@ -81,15 +79,17 @@ def _strip_token_prefix(token: str) -> str:
     return token
 
 
+def _seal_token(prefix: str, k: bytes, plain: str, nonce: bytes | None = None) -> str:
+    nonce = nonce or secrets.token_bytes(12)
+    ct_with_tag = AESGCM(k).encrypt(nonce, plain.encode("utf-8"), None)
+    return prefix + _b64url(bytes([TOKEN_VERSION_CURRENT]) + nonce + ct_with_tag)
+
+
 def tokenize(k: bytes, plain: str, nonce: bytes | None = None) -> str:
     """Encrypt plaintext using AES-256-GCM (NIST SP 800-38D, 12B nonce + 16B tag)."""
     if not plain:
         return ""
-    nonce = nonce or secrets.token_bytes(12)
-    pt = plain.encode("utf-8")
-    aesgcm = AESGCM(k)
-    ct_with_tag = aesgcm.encrypt(nonce, pt, None)
-    return TOKEN_PREFIX_CURRENT + _b64url(bytes([TOKEN_VERSION_CURRENT]) + nonce + ct_with_tag)
+    return _seal_token(TOKEN_PREFIX_CURRENT, k, plain, nonce)
 
 
 def detokenize(k: bytes, token: str) -> str:
@@ -123,14 +123,6 @@ def detokenize(k: bytes, token: str) -> str:
 DEFAULT_SHARE_KEY = "abcdfg"
 
 
-def _encrypt_share_bytes(k: bytes, plain: str) -> str:
-    nonce = secrets.token_bytes(12)
-    pt = plain.encode("utf-8")
-    aesgcm = AESGCM(k)
-    ct_with_tag = aesgcm.encrypt(nonce, pt, None)
-    return SHARE_SCHEME_CURRENT + _b64url(bytes([TOKEN_VERSION_CURRENT]) + nonce + ct_with_tag)
-
-
 def encrypt_share(key: str = "", plaintext: str | list = "", lock_export: bool = False, expires_at: int | None = None) -> str:
     """Encrypt a share link or list of links into a clean tws3://<base64url> token.
 
@@ -159,11 +151,11 @@ def encrypt_share(key: str = "", plaintext: str | list = "", lock_export: bool =
     else:
         pt = str(plaintext)
 
-    return _encrypt_share_bytes(_share_derived_key(key), pt)
+    return _seal_token(SHARE_SCHEME_CURRENT, _share_derived_key(key), pt)
 
 
-def _extract_share_payload_bytes(token: str) -> tuple[int, bytes, bytes, bytes] | None:
-    """Parse share token into (version, raw_bytes, nonce, ct_with_tag) or None."""
+def _extract_share_payload_bytes(token: str) -> tuple[bytes, bytes] | None:
+    """Parse share token into (nonce, ct_with_tag) or None."""
     if not token:
         return None
     t = token.strip()
@@ -182,7 +174,7 @@ def _extract_share_payload_bytes(token: str) -> tuple[int, bytes, bytes, bytes] 
         return None
     if not raw or raw[0] != TOKEN_VERSION_CURRENT or len(raw) < 1 + 12 + 16:
         return None
-    return raw[0], raw, raw[1:13], raw[13:]
+    return raw[1:13], raw[13:]
 
 
 def decrypt_share_payload(key: str, token: str) -> tuple[str | list, dict]:
@@ -200,7 +192,7 @@ def decrypt_share_payload(key: str, token: str) -> tuple[str | list, dict]:
             raise VaultError("TwinSock share verification failed (tampered token)")
         return token, {"lock_export": False, "expires_at": None}
 
-    ver, raw, nonce, ct_with_tag = parsed
+    nonce, ct_with_tag = parsed
 
     keys_to_try = []
     if key and key.strip():
@@ -208,7 +200,6 @@ def decrypt_share_payload(key: str, token: str) -> tuple[str | list, dict]:
     if DEFAULT_SHARE_KEY not in keys_to_try:
         keys_to_try.append(DEFAULT_SHARE_KEY)
 
-    last_error = None
     decrypted_text = None
 
     for candidate_key in keys_to_try:
@@ -217,8 +208,7 @@ def decrypt_share_payload(key: str, token: str) -> tuple[str | list, dict]:
             pt = AESGCM(k).decrypt(nonce, ct_with_tag, None)
             decrypted_text = pt.decode("utf-8")
             break
-        except (InvalidTag, UnicodeDecodeError, ValueError) as e:
-            last_error = e
+        except (InvalidTag, UnicodeDecodeError, ValueError):
             continue
 
     if decrypted_text is None:
@@ -264,19 +254,17 @@ def decrypt_share(key: str, token: str) -> str:
 
 
 def encrypt_field(purpose: str, plaintext: str) -> str:
-    with _lock:
-        return tokenize(_field_key(purpose), plaintext)
+    return tokenize(_field_key(purpose), plaintext)
 
 
 def decrypt_field(purpose: str, token: str) -> str:
-    with _lock:
-        if not token:
-            return ""
-        if any(token.startswith(p) for p in TOKEN_PREFIXES):
-            return detokenize(_field_key(purpose), token)
-        if token.startswith(("tws2.", "__")):
-            raise VaultError("legacy_format")
-        return token
+    if not token:
+        return ""
+    if any(token.startswith(p) for p in TOKEN_PREFIXES):
+        return detokenize(_field_key(purpose), token)
+    if token.startswith(("tws2.", "__")):
+        raise VaultError("legacy_format")
+    return token
 
 
 def seal_dict(purpose: str, d: dict, fields: tuple | list) -> dict:
@@ -328,7 +316,7 @@ def export_payload(manual_servers, subscriptions):
 
     return {
         "schema": "socksicle-export",
-        "note": "Secret fields (passwords, links) in this file are stored in plain text — "
+        "note": "Secret fields (passwords, links) in this file are stored in plain text - "
                 "do not share or store it unnecessarily.",
         "manual_servers": exported_manuals,
         "subscriptions": exported_subs,
@@ -361,10 +349,10 @@ def import_payload(data):
                     continue
                 if srv:
                     servers.append(srv)
-        raw["servers"] = servers
-        subs.append(raw)
+        subs.append({**raw, "servers": servers})
     return manuals, subs
 
 
 def _reset():
-    pass
+    _field_key.cache_clear()
+    _share_derived_key.cache_clear()

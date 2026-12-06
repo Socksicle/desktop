@@ -49,6 +49,7 @@ Defensive code is appropriate at genuine trust boundaries. It is not a substitut
 - Do not catch `Exception` and ignore it. Prefer the narrowest useful exception type. Where a broad catch is genuinely required at an application/process boundary, log actionable context and handle the failure deliberately. Never use a bare `except:`.
 - Do not treat “did not crash” as proof of correctness. A function that returns the wrong result quietly is still broken.
 - Avoid redundant `None` handling, duplicate validation, duplicate state, repeated normalization, and multiple layers of fallback for the same condition.
+- Before complicating a solution for the sake of a hypothetical race condition or an extremely improbable security scenario, first explain to the user exactly how the problem could manifest, how likely it is, and what complexity cost it incurs. Obtain their consent. Do not silently expand task scope merely for theoretical robustness.
 
 ### 2.3 No fake completeness
 
@@ -107,6 +108,8 @@ This is a practical guide, not a ritual. Do not waste time performing unnecessar
 - Target Python 3.10 or newer.
 - Write idiomatic Python and PySide6 code. Follow surrounding naming, formatting, and module conventions unless they are directly responsible for a bug or conflict with a rule here.
 - Use type hints where practical, especially at module boundaries and for values that are easy to confuse (`str | None`, `list[Path]`, validated integer ports, and similar contracts).
+- Use `pathlib.Path` for all filesystem operations; never use raw string concatenation or hardcoded path separators (`/` or `\`).
+- When referencing or launching external binaries, account for platform differences (e.g. `.exe` extensions on Windows, executable permissions on Linux).
 - Keep data models such as `Server`, `Subscription`, and `Settings` explicit. Validate fields at boundaries instead of inferring schemas dynamically throughout the codebase.
 - Use `logging.getLogger(__name__)`; do not use `print()` for application diagnostics.
 - Prefer narrow exception types. Never use a bare `except:`. A broad `except Exception` is acceptable only when there is a specific reason to contain a failure at an application boundary, and it must be logged and handled intentionally.
@@ -193,6 +196,8 @@ Do not invent linting, type-checking, formatting, or CI jobs. The current CI run
 - For a regression, demonstrate the old failure when feasible, then verify the fixed behavior.
 - Test relevant negative cases and boundaries, not just the happy path: malformed input, missing data, invalid types, expired or stale state, permission failures, unavailable ports, partial writes, timeouts, and platform-specific errors where relevant.
 - Do not delete or weaken an existing assertion just to make the suite pass. Do not change a test to agree with a new implementation until confirming the new behavior is actually correct.
+- Never add `@pytest.mark.skip`, `@pytest.mark.xfail`, or comment out existing assertions to make tests pass.
+- Any change to existing test assertions requires explicit user permission and must be justified in the completion report.
 - Do not replace the dependency under test with a mock that makes the critical behavior impossible to exercise.
 - A green test suite is evidence, not a proof of correctness. For security-sensitive code, add adversarial cases and inspect what the tests genuinely establish.
 - Keep test helpers simpler than the production code. Avoid a homemade testing framework for a small suite.
@@ -241,6 +246,7 @@ Socksicle handles network routing, remote server configurations, credentials, lo
 
 ### 8.5 Dependencies and build paths
 
+- Do not run `pip install` or modify installed packages during task execution, except for the initial project setup command (`pip install -e ".[dev]"`).
 - Do not install a package suggested by an AI without verifying that it exists, is the intended package, and is appropriate for this project.
 - Do not change dependency versions or lockfiles opportunistically. Use the repository's existing dependency-management process.
 - Treat `pyproject.toml`, packaging/build scripts, CI workflows, release scripts, and files that execute during installation or tests as security-sensitive.
@@ -281,6 +287,14 @@ Refactor only when it is necessary to implement the requested behavior safely or
 - After editing, re-read every touched region and inspect the complete diff, including whitespace and generated files.
 - Do not modify `AGENTS.md` itself, other agent rules, CI, packaging, or security configuration just to make a task easier. Any change to persistent agent instructions needs explicit user approval.
 - Do not add new files unless the feature, test, or modularity need genuinely requires them.
+
+### 11.1 Restricted files
+
+Do not modify the following files without explicit instruction from the user:
+- `AGENTS.md`
+- `tests/conftest.py`
+- `pyproject.toml`
+- `.github/workflows/*`
 
 ## 12. External information and uncertainty
 
@@ -331,11 +345,11 @@ When uncertain whether to broaden the patch, keep the scope narrow and explain t
 
 ## 16. Git Remote Workflow
 
-1. Репозиторий подключен к двум remote-серверам:
-   - `origin` — дев-репозиторий для активной разработки и тестов с командой: https://github.com/Socksicle/desktop-dev.git
-   - `release` — основной публичный репозиторий для пользователей: https://github.com/Socksicle/desktop.git
-2. Правила для агента:
-   - Все новые изменения, коммиты, черновые фичи и автопуши отправлять строго в `origin` (`git push origin <branch>`).
-   - Категорически запрещено пушить напрямую в `release` без явной команды пользователя «зарелизь» или «запушь в релиз».
-   - Перед пушем в `release` убедиться, что локальная ветка синхронизирована с `origin/main` и все тесты/сборка проходят без ошибок.
+1. The repository is connected to two remotes:
+   - `origin` — development repository for active development and team testing: https://github.com/Socksicle/desktop-dev.git
+   - `release` — primary public repository for end-users: https://github.com/Socksicle/desktop.git
+2. Agent rules:
+   - Only push when explicitly instructed by the user to push. When pushing, send changes strictly to `origin` (`git push origin <branch>`).
+   - Pushing directly to `release` is strictly forbidden without an explicit user command such as "release" or "push to release".
+   - Before pushing to `release`, ensure the local branch is synchronized with `origin/main` and all tests pass without errors.
 

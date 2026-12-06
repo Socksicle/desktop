@@ -1,22 +1,46 @@
 // Socksicle: allow systemd-resolved DNS configuration of the sing-box TUN
 // interface without a password on every connect. sing-box sets link DNS via
-// resolvectl, which triggers polkit auth per call otherwise.
-//
-// The subject of these actions is resolvectl itself; after exec it holds no
-// capabilities (P' = P(inh) & F(inh) is empty — see capabilities(7)). The
-// sing-box core that spawned it keeps cap_net_admin in its permitted/effective
-// set (granted once via setcap), so authorization is based on the parent.
+// direct D-Bus calls or resolvectl, which triggers polkit auth per call otherwise.
 polkit.addRule(function(action, subject) {
     var allowed = {
         "org.freedesktop.resolve1.set-dns-servers": true,
         "org.freedesktop.resolve1.set-domains": true,
         "org.freedesktop.resolve1.set-default-route": true,
+        "org.freedesktop.resolve1.set-dns-over-tls": true,
+        "org.freedesktop.resolve1.set-mdns": true,
+        "org.freedesktop.resolve1.set-llmnr": true,
+        "org.freedesktop.resolve1.flush-caches": true,
         "org.freedesktop.resolve1.revert": true
     };
     if (!allowed[action.id]) {
         return polkit.Result.NOT_HANDLED;
     }
+    function hasNetAdmin(pid) {
+        if (!pid || pid <= 1) {
+            return false;
+        }
+        try {
+            var status = polkit.spawn(["/bin/grep", "-E",
+                "^CapEff:|^CapPrm:",
+                "/proc/" + pid + "/status"]).toString();
+            var caps = 0;
+            var re = /Cap(?:Eff|Prm):\s*([0-9a-fA-F]+)/g;
+            var m;
+            while ((m = re.exec(status)) !== null) {
+                caps |= parseInt(m[1].slice(-8), 16);
+            }
+            // CAP_NET_ADMIN = bit 12
+            return (caps & 0x1000) !== 0;
+        } catch (e) {
+            return false;
+        }
+    }
     try {
+        // Direct D-Bus call from sing-box core holding cap_net_admin
+        if (hasNetAdmin(subject.pid)) {
+            return polkit.Result.YES;
+        }
+        // Helper process (e.g. resolvectl) spawned by sing-box
         var ppid_out = polkit.spawn(["/bin/ps", "-o", "ppid=", "-p",
                                      String(subject.pid)]).toString().trim();
         var ppid = parseInt(ppid_out, 10);
@@ -26,17 +50,7 @@ polkit.addRule(function(action, subject) {
         if (!ppid || ppid <= 1) {
             return polkit.Result.NOT_HANDLED;
         }
-        var status = polkit.spawn(["/bin/grep", "-E",
-            "^CapEff:|^CapPrm:",
-            "/proc/" + ppid + "/status"]).toString();
-        var caps = 0;
-        var re = /Cap(?:Eff|Prm):\s*([0-9a-fA-F]+)/g;
-        var m;
-        while ((m = re.exec(status)) !== null) {
-            caps |= parseInt(m[1], 16);
-        }
-        // CAP_NET_ADMIN = bit 12
-        if ((caps & 0x1000) !== 0) {
+        if (hasNetAdmin(ppid)) {
             return polkit.Result.YES;
         }
     } catch (e) {

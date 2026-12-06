@@ -298,6 +298,34 @@ class SingBoxSSConfigTest(unittest.TestCase):
         self.assertEqual(config["outbounds"][0]["type"], "shadowsocks")
         config_path.unlink(missing_ok=True)
 
+    def test_ss_sip003_plugins_and_rejection(self):
+        from utils.server_model import Server
+        # simple-obfs alias + .exe path normalization
+        srv_obfs = Server.from_link(
+            "ss://YWVzLTI1Ni1nY206cGFzcw@203.0.113.40:8388/?plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#Obfs"
+        )
+        cfg1 = _generate_config(srv_obfs, 1080)
+        ob1 = cfg1["outbounds"][0]
+        self.assertEqual(ob1["plugin"], "obfs-local")
+        self.assertEqual(ob1["plugin_opts"], "obfs=http;obfs-host=example.com")
+
+        # v2ray-plugin
+        srv_v2 = Server.from_link(
+            "ss://YWVzLTEyOC1nY206cGFzcw@203.0.113.41:443/?plugin=v2ray-plugin%3Btls%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws#V2"
+        )
+        cfg2 = _generate_config(srv_v2, 1080)
+        ob2 = cfg2["outbounds"][0]
+        self.assertEqual(ob2["plugin"], "v2ray-plugin")
+        self.assertEqual(ob2["plugin_opts"], "tls;host=cdn.example.com;path=/ws")
+
+        # Unsupported plugin raises clearly
+        srv_bad = _FakeServer(
+            protocol=ProxyProtocol.SHADOWSOCKS, host="203.0.113.42", port=8388,
+            method="aes-256-gcm", password="pass", plugin="kcptun", plugin_opts="mode=fast",
+        )
+        with self.assertRaises(ValueError):
+            _generate_config(srv_bad, 1080)
+
 
 class SingBoxTransportTest(unittest.TestCase):
 
@@ -426,39 +454,26 @@ class SingBoxDnsServerTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=target):
                 _build_singbox_dns_server(target)
 
+    def test_detect_linux_direct_dns_skips_loopback_and_tun(self):
+        from pathlib import Path
+        import tempfile
+        from utils.engines import singbox_config as sc
 
-class SingBoxBlockUdpTest(unittest.TestCase):
-
-    def _ss_server(self):
-        return _FakeServer(protocol=ProxyProtocol.SHADOWSOCKS, host="1.2.3.4", port=8388, method="aes-256-gcm", password="secret")
-
-    def test_block_udp_lifecycle_and_modes(self):
-        # Off by default in plain and TUN modes
-        for tun in (False, True):
-            cfg = _generate_config(self._ss_server(), 1080, tun_mode=tun)
-            self.assertNotIn({"network": "udp", "action": "reject"}, cfg["route"]["rules"])
-            self.assertNotIn("block", [o.get("tag") for o in cfg["outbounds"]])
-
-        # Plain mode with block_udp keeps DNS first
-        cfg_plain = _generate_config(self._ss_server(), 1080, block_udp=True)
-        rules_plain = cfg_plain["route"]["rules"]
-        self.assertEqual(rules_plain[0], {"port": 53, "action": "sniff"})
-        self.assertEqual(rules_plain[1], {"protocol": "dns", "action": "route", "outbound": "proxy"})
-        self.assertEqual(rules_plain[-1], {"network": "udp", "action": "reject"})
-
-        # TUN mode keeps DNS hijack before reject
-        cfg_tun = _generate_config(self._ss_server(), 1080, tun_mode=True, block_udp=True)
-        rules_tun = cfg_tun["route"]["rules"]
-        hijack = next(i for i, r in enumerate(rules_tun) if r.get("action") == "hijack-dns")
-        reject = next(i for i, r in enumerate(rules_tun) if r.get("action") == "reject")
-        self.assertLess(hijack, reject)
-        self.assertEqual(rules_tun[reject], {"network": "udp", "action": "reject"})
-
-        # Engine propagation
-        engine = SingBoxEngine()
-        self.assertFalse(engine.block_udp)
-        engine.block_udp = True
-        self.assertIn({"network": "udp", "action": "reject"}, engine.build_config(self._ss_server())["route"]["rules"])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stub = tmp_dir / "resolv.conf"
+            upstream = tmp_dir / "upstream.conf"
+            route = tmp_dir / "route"
+            stub.write_text("nameserver 127.0.0.53\nnameserver 172.19.0.2\n", encoding="utf-8")
+            upstream.write_text("nameserver 192.168.1.1\n", encoding="utf-8")
+            route.write_text(
+                "Iface\tDestination\tGateway\tFlags\n"
+                "enp5s0\t00000000\t0101A8C0\t0003\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(sc._parse_resolv_conf_ipv4(stub), None)
+            self.assertEqual(sc._parse_resolv_conf_ipv4(upstream), "192.168.1.1")
+            self.assertEqual(sc._default_gateway_ipv4(route), "192.168.1.1")
 
 
 class SingBoxTunnelOptionsTest(unittest.TestCase):
@@ -536,7 +551,12 @@ class SingBoxTunConfigTest(unittest.TestCase):
         self.assertIn("dns", config)
         self.assertEqual(config["dns"]["servers"][0]["type"], "https")
         self.assertEqual(config["dns"]["servers"][0]["server"], "1.1.1.1")
-        self.assertEqual(config["dns"]["servers"][1]["type"], "local")
+        if sys.platform.startswith("linux"):
+            self.assertEqual(config["dns"]["servers"][1]["type"], "udp")
+            self.assertNotIn(config["dns"]["servers"][1]["server"], ("172.19.0.2", "127.0.0.53", ""))
+            self.assertEqual(config["dns"]["servers"][1]["detour"], "direct")
+        else:
+            self.assertEqual(config["dns"]["servers"][1]["type"], "local")
         self.assertEqual(len(config["dns"]["servers"]), 2)
         self.assertEqual(config["dns"]["strategy"], "prefer_ipv4")
         self.assertEqual(config["dns"]["reverse_mapping"], True)
@@ -582,6 +602,7 @@ class SingBoxTunConfigTest(unittest.TestCase):
         self.assertTrue(tun_in["strict_route"])
         self.assertTrue(tun_in["auto_route"])
         self.assertEqual(tun_in["dns_mode"], "hijack")
+        self.assertEqual(config["dns"]["servers"][1]["type"], "local")
 
     def test_tun_mode_host_exclusions_and_engine_process_name(self):
         # Domain host

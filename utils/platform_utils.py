@@ -51,10 +51,9 @@ def is_linux() -> bool:
 @functools.lru_cache(maxsize=1)
 def get_real_app_version() -> str:
     """Retrieve actual application version from pyproject.toml or package metadata."""
-    base_ver = "0.1.2-rc.1"
+    base_ver = "0.1.3"
     for candidate in (get_app_dir() / "pyproject.toml",
-                      Path(__file__).resolve().parent.parent / "pyproject.toml",
-                      Path.cwd() / "pyproject.toml"):
+                      Path(__file__).resolve().parent.parent / "pyproject.toml"):
         try:
             if candidate.is_file():
                 content = candidate.read_text(encoding="utf-8")
@@ -110,9 +109,9 @@ def get_log_dir() -> Path:
     """OS-correct writable log directory."""
     if is_windows():
         base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        d = base / "socksicle" / "logs"
     else:
-        base = get_config_dir()
-    d = base / "socksicle" / "logs"
+        d = get_config_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -144,21 +143,18 @@ def _cleanup_for_restart() -> None:
         from PySide6.QtCore import QCoreApplication
         app = QCoreApplication.instance()
         if app is not None:
-            if hasattr(app, "_instance_lock") and app._instance_lock is not None:
+            if getattr(app, "_instance_lock", None) is not None:
                 try:
                     app._instance_lock.unlock()
-                except Exception:
-                    pass
+                except (AttributeError, RuntimeError) as e:
+                    log.debug("Failed to unlock instance lock before restart: %s", e)
                 app._instance_lock = None
             app.quit()
-    except Exception:
-        pass
-    try:
         from utils.single_instance import get_single_instance_name
         from PySide6.QtNetwork import QLocalServer
         QLocalServer.removeServer(get_single_instance_name())
-    except Exception:
-        pass
+    except (ImportError, AttributeError, RuntimeError) as e:
+        log.debug("Pre-restart cleanup skipped: %s", e)
 
 
 def elevate_restart() -> bool:
@@ -196,16 +192,23 @@ def elevate_restart() -> bool:
 
     if is_linux():
         import shutil
-        if is_frozen():
+        appimage = os.environ.get("APPIMAGE")
+        app_dir = get_app_dir()
+        if appimage and Path(appimage).is_file():
+            launcher_args = [appimage, *args_list]
+            restart_cwd = str(Path(appimage).parent)
+        elif is_frozen():
             launcher_args = [sys.executable, *args_list]
+            restart_cwd = str(Path.home()) if "/tmp/.mount_" in str(app_dir) else str(app_dir)
         else:
             launcher_args = [sys.executable, sys.argv[0], *args_list]
+            restart_cwd = str(app_dir)
 
         for launcher in ("pkexec", "sudo"):
             if shutil.which(launcher) is None:
                 continue
             try:
-                subprocess.Popen([launcher, *launcher_args], cwd=str(get_app_dir()))
+                subprocess.Popen([launcher, *launcher_args], cwd=restart_cwd)
                 log.info("Restarting with elevated privileges via %s", launcher)
                 _cleanup_for_restart()
                 sys.exit(0)
@@ -333,6 +336,23 @@ def _systemd_resolved_active() -> bool:
         return False
 
 
+def _files_match(path1: Path, path2: Path) -> bool:
+    """Return True if both files exist, have identical size and SHA-256."""
+    try:
+        p1, p2 = Path(path1), Path(path2)
+        if not p1.is_file() or not p2.is_file() or p1.stat().st_size != p2.stat().st_size:
+            return False
+        h1, h2 = hashlib.sha256(), hashlib.sha256()
+        with open(p1, "rb") as f1, open(p2, "rb") as f2:
+            while c1 := f1.read(65536):
+                h1.update(c1)
+            while c2 := f2.read(65536):
+                h2.update(c2)
+        return h1.digest() == h2.digest()
+    except OSError:
+        return False
+
+
 def grant_tun_capabilities(binary_path: str | Path | None, parent_window=None) -> bool:
     """Grant TUN privileges to the sing-box binary via a single Polkit prompt.
 
@@ -351,6 +371,49 @@ def grant_tun_capabilities(binary_path: str | Path | None, parent_window=None) -
         return False
 
     import shutil
+
+    # If the binary is on a read-only filesystem (e.g. SquashFS inside an AppImage)
+    # setcap will fail with EROFS. Copy it to the user config dir where it can be modified.
+    appdir = os.environ.get("APPDIR")
+    is_ro_fs = False
+    statvfs_fn, st_rdonly = getattr(os, "statvfs", None), getattr(os, "ST_RDONLY", None)
+    if statvfs_fn and st_rdonly:
+        try:
+            is_ro_fs = bool(statvfs_fn(path).f_flag & st_rdonly)
+        except OSError:
+            pass
+    is_ro_mount = (
+        bool(appdir and str(path).startswith(appdir)) or "/tmp/.mount_" in str(path)
+        or is_ro_fs or (not os.access(path, os.W_OK) and ("mount" in str(path) or bool(appdir)))
+    )
+
+    # Check if a newer or different AppImage binary exists to sync to config dir
+    app_src = None
+    if appdir:
+        for cand in (Path(appdir) / "bin" / "singbox" / path.name,
+                     Path(appdir) / "bin" / path.name,
+                     Path(appdir) / "usr" / "bin" / path.name,
+                     get_app_dir() / "bin" / "singbox" / path.name,
+                     get_app_dir() / "bin" / path.name):
+            if cand.is_file() and cand.stat().st_size > 0:
+                app_src = cand
+                break
+
+    source_bin = path if is_ro_mount else (app_src if (app_src and not _files_match(path, app_src)) else None)
+    if source_bin is not None:
+        try:
+            user_bin_dir = get_config_dir() / "bin" / "singbox"
+            user_bin_dir.mkdir(parents=True, exist_ok=True)
+            writable_binary = user_bin_dir / source_bin.name
+            if not writable_binary.is_file() or not _files_match(writable_binary, source_bin):
+                shutil.copy2(source_bin, writable_binary)
+                writable_binary.chmod(0o755)
+                log.info("Copied engine binary to %s for TUN capabilities", writable_binary)
+            path = writable_binary
+        except OSError as e:
+            log.warning("Failed to copy binary to writable location: %s", e)
+            if is_ro_mount:
+                return False
 
     pkexec_bin = shutil.which("pkexec")
     if not pkexec_bin:
@@ -376,7 +439,7 @@ def grant_tun_capabilities(binary_path: str | Path | None, parent_window=None) -
     if not setcap_bin:
         setcap_bin = "setcap"
 
-    script = f"setcap {shlex.quote(_TUN_CAPS_MASK)} {shlex.quote(str(path))}"
+    script = f"{shlex.quote(str(setcap_bin))} {shlex.quote(_TUN_CAPS_MASK)} {shlex.quote(str(path))}"
     rule_src = _tun_rule_source() if rule_needed else None
     if rule_needed:
         if rule_src is None:
@@ -415,9 +478,6 @@ def grant_tun_capabilities(binary_path: str | Path | None, parent_window=None) -
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("grant_tun_capabilities failed: %s", e)
         return False
-
-
-
 
 
 def setup_logging(level: int = logging.INFO) -> Path:

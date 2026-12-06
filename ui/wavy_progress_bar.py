@@ -33,11 +33,20 @@ class WavyLinearProgressBar(QWidget):
         self._track = QColor(getattr(theme, "secondary_container", "#4A4458"))
         self.setFixedHeight(int(_THICKNESS + 2 * _AMPLITUDE))
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setInterval(_TICK_MS)
         self._timer.timeout.connect(self._advance_phase)
 
+    def _sync_timer(self) -> None:
+        if self.isVisible() and self._amplitude() > 0.0:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
     def set_value(self, value: float) -> None:
         self._value = max(0.0, min(1.0, float(value)))
+        self._sync_timer()
         self.update()
 
     def value(self) -> float:
@@ -45,13 +54,16 @@ class WavyLinearProgressBar(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._timer.start()
+        self._sync_timer()
 
     def hideEvent(self, event):
         self._timer.stop()
         super().hideEvent(event)
 
     def _advance_phase(self):
+        if self._amplitude() == 0.0:
+            self._timer.stop()
+            return
         self._phase = (self._phase + _PHASE_STEP) % _WAVELENGTH
         self.update()
 

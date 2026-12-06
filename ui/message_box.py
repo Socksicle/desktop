@@ -49,6 +49,7 @@ class MessageBox(QDialog):
     StandardButton = StandardButton
     ButtonRole = ButtonRole
     Icon = Icon
+    _active_overlays: list = []
 
     def __init__(self, parent=None, icon: Icon = Icon.NoIcon, title: str = "", text: str = "",
                  buttons=StandardButton.NoButton, theme=None):
@@ -60,6 +61,7 @@ class MessageBox(QDialog):
         self._icon_type = icon
         self._custom_pixmap = None
         self._title = title
+        self._msg_text = text
         self._buttons: list[QPushButton] = []
         self._button_to_standard: dict[QPushButton, StandardButton] = {}
         self._standard_to_button: dict[StandardButton, QPushButton] = {}
@@ -393,7 +395,7 @@ class MessageBox(QDialog):
             if self._target_parent:
                 try:
                     self._target_parent.removeEventFilter(self)
-                except Exception:
+                except (RuntimeError, AttributeError):
                     pass
             self.hide()
             if self._loop and self._loop.isRunning():
@@ -431,9 +433,15 @@ class MessageBox(QDialog):
         self._anim.setEndValue(1.0)
         self._anim.start()
 
-        self._loop = QEventLoop()
-        self._loop.exec()
-        return self._calculate_result()
+        if self._is_overlay:
+            self._active_overlays.append(self)
+        try:
+            self._loop = QEventLoop()
+            self._loop.exec()
+            return self._calculate_result()
+        finally:
+            if self._is_overlay and self in self._active_overlays:
+                self._active_overlays.remove(self)
 
     exec_ = exec
 
@@ -535,7 +543,17 @@ class MessageBox(QDialog):
             except TypeError:
                 return curr_fn(parent, title, text)
 
-        dlg = cls(parent=parent, icon=icon, title=title or tr(default_title_key),
+        target_title = title or tr(default_title_key)
+        for existing in getattr(cls, "_active_overlays", []):
+            if (
+                existing.isVisible()
+                and getattr(existing, "_title", None) == target_title
+                and getattr(existing, "_msg_text", None) == text
+            ):
+                existing.raise_()
+                return StandardButton.Ok
+
+        dlg = cls(parent=parent, icon=icon, title=target_title,
                   text=text, buttons=buttons, theme=theme)
         if informative_text:
             dlg.setInformativeText(informative_text)

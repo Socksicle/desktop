@@ -317,3 +317,41 @@ def test_subscription_metadata_and_description(monkeypatch):
     with patch.object(sub_manager, '_open_subscription_request', return_value=_mock_resp(preamble_body, {})):
         _, meta = sub_manager.parse_subscription('https://example.com/sub')
     assert meta['description'] == 'Welcome to the club'
+
+    # In-body directive metadata parsing without leaking into description
+    ann_b64 = base64.b64encode("👤 User: test\n⏳ Days: 30".encode()).decode()
+    body_with_directives = (
+        f"#profile-title: base64:VGVzdCBTdWI=\n"
+        f"#subscription-userinfo: upload=100; download=200; total=1000; expire=1800000000\n"
+        f"#profile-update-interval: 2\n"
+        f"#support-url: https://t.me/support\n"
+        f"#profile-web-page-url: https://sub.example.com\n"
+        f"#announce: base64:{ann_b64}\n"
+        f"#fallback-url: https://fallback.example.com\n"
+        f"ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388\n"
+    )
+    b64_directives_body = base64.b64encode(body_with_directives.encode()).decode()
+    with patch.object(sub_manager, '_open_subscription_request', return_value=_mock_resp(b64_directives_body, {})):
+        links, meta = sub_manager.parse_subscription('https://example.com/sub')
+    assert len(links) == 1
+    assert meta['profile_title'] == 'Test Sub'
+    assert meta['traffic'] == {'used': 300, 'total': 1000, 'expire': 1800000000}
+    assert meta['profile_update_interval'] == 2
+    assert meta['support_url'] == 'https://t.me/support'
+    assert meta['profile_web_page_url'] == 'https://sub.example.com'
+    assert meta['announce'] == "👤 User: test\n⏳ Days: 30"
+    assert meta['description'] == "👤 User: test\n⏳ Days: 30"
+    assert '#profile-title' not in meta['description']
+    assert '#subscription-userinfo' not in meta['description']
+
+    # Directives without announce: preamble must not leak directive lines
+    body_no_announce = (
+        "#profile-title: base64:VGVzdA==\n"
+        "#subscription-userinfo: upload=0; download=0; total=500; expire=1800000000\n"
+        "ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388\n"
+    )
+    b64_no_announce = base64.b64encode(body_no_announce.encode()).decode()
+    with patch.object(sub_manager, '_open_subscription_request', return_value=_mock_resp(b64_no_announce, {})):
+        _, meta = sub_manager.parse_subscription('https://example.com/sub')
+    assert meta['profile_title'] == 'Test'
+    assert meta['description'] == ''

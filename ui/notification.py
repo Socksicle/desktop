@@ -62,12 +62,31 @@ class NotificationManager:
             msg = tr("tray.connect_to").format(name=server_name)
         return self.notify(NotificationType.CONNECTING, tr("tray.connecting"), msg)
 
-    def notify_connected(self, ip: str, flag: str = "") -> bool:
-        if flag:
-            title = tr("tray.connected_flag").format(flag=flag, ip=ip)
+    def notify_connected(
+        self,
+        ip: str,
+        flag: str = "",
+        server_name: str = "",
+        location: str = "",
+        mode: str = "",
+    ) -> bool:
+        base = tr("status.connected")
+        if server_name:
+            prefix = f"{flag} " if flag else ""
+            title = f"{base} - {prefix}{server_name}"
+        elif flag:
+            title = f"{base} {flag}"
         else:
-            title = tr("tray.connected_plain").format(ip=ip)
-        msg = tr("tray.connected_msg").format(ip=ip)
+            title = base
+
+        parts = []
+        if location:
+            parts.append(location)
+        if ip:
+            parts.append(f"IP: {ip}")
+        if mode:
+            parts.append(mode)
+        msg = " · ".join(parts) if parts else tr("tray.connected_msg").format(ip=ip)
         return self.notify(NotificationType.CONNECTED, title, msg)
 
     def notify_disconnected(self) -> bool:
@@ -115,6 +134,6 @@ class NotificationManager:
     def notify_tray_minimized(self) -> bool:
         return self.notify(
             NotificationType.TRAY_MINIMIZED,
-            "Socksicle",
+            tr("tray.minimized_title"),
             tr("tray.running"),
         )

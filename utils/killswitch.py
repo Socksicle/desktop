@@ -138,7 +138,7 @@ class KillSwitchManager:
             if not is_admin():
                 # nftables requires root even to list the table, so a stale
                 # drop policy cannot be detected or removed from here.
-                log.warning(
+                log.debug(
                     "Cannot verify or remove a previous Kill Switch table "
                     "without root; if network access is blocked, start "
                     "Socksicle as root to clean it")

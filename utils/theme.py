@@ -6,8 +6,8 @@ Material 3 preset palettes.
 
 Supports the classic M3 SPEC_2021 and the M3 Expressive SPEC_2025
 tonal-spot recipes. Tones are CIELAB L* (which is exactly what an M3
-"tone" is); hue/chroma live in CIELAB LCH as a close, dependency-free
-stand-in for CAM16-UCS.
+"tone" is); hue/chroma are CAM16, so the M3 recipe constants and hue
+rotations apply in their native HCT units.
 """
 import json
 import logging
@@ -19,6 +19,8 @@ import subprocess
 import sys
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
+
+from utils.hct import DislikeAnalyzer, _delinearize, _linearize, hct_to_rgb, rgb_to_hct
 
 log = logging.getLogger("theme")
 
@@ -95,7 +97,7 @@ def read_portal_setting(namespace: str, key: str, bus=None):
             return None
 
         return _unwrap_dbus_variant(reply.arguments()[0])
-    except Exception as e:
+    except (ImportError, AttributeError, RuntimeError, TypeError, IndexError) as e:
         log.debug("Failed to read portal setting %s/%s: %s", namespace, key, e)
         return None
 
@@ -105,7 +107,7 @@ def get_portal_accent_color(bus=None) -> QColor | None:
     try:
         raw = read_portal_setting("org.freedesktop.appearance", "accent-color", bus=bus)
         return _parse_portal_accent_color(raw)
-    except Exception as e:
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
         log.debug("Failed to read portal accent color: %s", e)
         return None
 
@@ -123,7 +125,7 @@ def get_portal_color_scheme(bus=None) -> int | None:
         raw = read_portal_setting("org.freedesktop.appearance", "color-scheme", bus=bus)
         if raw is not None:
             return int(raw)
-    except Exception as e:
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
         log.debug("Failed to read portal color scheme: %s", e)
     return None
 
@@ -190,13 +192,13 @@ def _srgb_to_linear(c: float) -> float:
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
-def _linear_to_srgb(c: float) -> float:
-    c = max(0.0, min(1.0, c))
-    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
-
-
 def _rgb_to_lch(color: "QColor") -> tuple[float, float, float]:
     """sRGB -> CIELAB L* (the M3 tone) + LCH hue/chroma. Returns (L, C, H)."""
+    if color.red() == color.green() == color.blue():
+        y = _srgb_to_linear(color.redF())
+        lab_l = 116.0 * (y ** (1.0 / 3.0) if y > 0.008856 else 7.787 * y + 16.0 / 116.0) - 16.0
+        return max(0.0, min(100.0, lab_l)), 0.0, 0.0
+
     r = _srgb_to_linear(color.redF())
     g = _srgb_to_linear(color.greenF())
     b = _srgb_to_linear(color.blueF())
@@ -218,64 +220,38 @@ def _rgb_to_lch(color: "QColor") -> tuple[float, float, float]:
     return lab_l, chroma, hue
 
 
-def _lch_to_rgbTone(lightness: float, chroma: float, hue: float) -> tuple[int, int, int] | None:
-    """LCH -> sRGB bytes. Returns None when the color is out of gamut."""
-    import math as _math
-
-    hue_rad = _math.radians(hue)
-    lab_a = chroma * _math.cos(hue_rad)
-    lab_b = chroma * _math.sin(hue_rad)
-    fy = (lightness + 16.0) / 116.0
-    fx = fy + lab_a / 500.0
-    fz = fy - lab_b / 200.0
-
-    def _finv(t: float) -> float:
-        return t ** 3 if t > 0.206893 else (t - 16.0 / 116.0) / 7.787
-
-    x = _finv(fx) * 0.95047
-    y = _finv(fy) * 1.0
-    z = _finv(fz) * 1.08883
-    r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
-    g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
-    b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
-    if min(r, g, b) < -0.001 or max(r, g, b) > 1.001:
-        return None
-    return (
-        int(round(_linear_to_srgb(r) * 255)),
-        int(round(_linear_to_srgb(g) * 255)),
-        int(round(_linear_to_srgb(b) * 255)),
-    )
-
-
 def _palette_tone(hue: float, chroma: float, tone: float) -> "QColor":
     """Color of a tonal palette at the given M3 tone (0-100).
 
     Keeps the requested chroma when the sRGB gamut allows it, otherwise
     bisects chroma down (same idea as TonalPalette gamut mapping).
     """
-    from PySide6.QtGui import QColor as _QColor
-
     tone = max(0.0, min(100.0, tone))
     if tone <= 0.5:
-        return _QColor(0, 0, 0)
+        return QColor(0, 0, 0)
     if tone >= 99.5:
-        return _QColor(255, 255, 255)
-    result = _lch_to_rgbTone(tone, chroma, _sanitize_degrees(hue))
+        return QColor(255, 255, 255)
+    if chroma <= 0.01:
+        fy = (tone + 16.0) / 116.0
+        y = fy ** 3 if fy > (6.0 / 29.0) else 3.0 * ((6.0 / 29.0) ** 2) * (fy - 4.0 / 29.0)
+        v = _delinearize(y * 100.0)
+        return QColor(v, v, v)
+    result = hct_to_rgb(_sanitize_degrees(hue), chroma, tone)
     if result is not None:
-        return _QColor(*result)
+        return QColor(*result)
     lo, hi, best = 0.0, chroma, None
     for _ in range(12):
         mid = (lo + hi) / 2.0
-        trial = _lch_to_rgbTone(tone, mid, _sanitize_degrees(hue))
+        trial = hct_to_rgb(_sanitize_degrees(hue), mid, tone)
         if trial is not None:
             best = trial
             lo = mid
         else:
             hi = mid
     if best is not None:
-        return _QColor(*best)
-    gray = _lch_to_rgbTone(tone, 0.0, 0.0) or (0, 0, 0)
-    return _QColor(*gray)
+        return QColor(*best)
+    gray = hct_to_rgb(_sanitize_degrees(hue), 0.0, tone) or (0, 0, 0)
+    return QColor(*gray)
 
 
 def _get_preferred_scheme_type() -> str | None:
@@ -290,8 +266,8 @@ def _get_preferred_scheme_type() -> str | None:
                 st = d.get("appearance", {}).get("palette", {}).get("type")
                 if st and isinstance(st, str):
                     return st
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                log.debug("Failed to read preferred scheme type from %s: %s", conf_path, e)
     return None
 
 
@@ -315,7 +291,7 @@ def _calculate_image_colorfulness(small: QImage) -> float:
 
 
 def _extract_dominant_color_from_image(image_path: str) -> tuple[QColor | None, str]:
-    """Extract dominant seed color and scheme type using 5-bit quantization and M3 scoring."""
+    """Extract dominant seed color and scheme type using 5-bit quantization and M3 hue-window scoring."""
     try:
         img = QImage(image_path)
         if img.isNull():
@@ -339,30 +315,48 @@ def _extract_dominant_color_from_image(image_path: str) -> tuple[QColor | None, 
                 entry[2] += g
                 entry[3] += b
 
-        candidates, total_count = [], 0
+        # Aggregate pixel populations into 360 hue buckets (Material Color Utilities Score)
+        hue_pop = [0] * 360
+        total_pop = 0
+        quantized_hct = []
         for cnt, r_sum, g_sum, b_sum in bins.values():
             qc = QColor(r_sum // cnt, g_sum // cnt, b_sum // cnt)
-            tone, chroma, hue = _rgb_to_lch(qc)
-            # Filter noise: too dark, too light, or pure gray
-            if tone < 20 or tone > 92 or chroma < 8.0:
-                continue
-            # Google Dislike filter: muddy yellow-green olive
-            if 88.0 <= hue <= 115.0 and chroma > 16.0 and tone < 65.0:
-                continue
-            candidates.append((qc, tone, chroma, hue, cnt))
-            total_count += cnt
+            h_hct, c_hct, t_hct = rgb_to_hct(qc.red(), qc.green(), qc.blue())
+            hue_idx = int(round(h_hct)) % 360
+            hue_pop[hue_idx] += cnt
+            total_pop += cnt
+            quantized_hct.append((qc, h_hct, c_hct, t_hct, hue_idx))
 
-        if not candidates:
+        if total_pop == 0:
             return None, "tonal-spot"
 
+        excited_proportions = [0.0] * 360
+        for hue in range(360):
+            prop = hue_pop[hue] / total_pop
+            if prop == 0.0:
+                continue
+            for neighbor in range(hue - 14, hue + 16):
+                excited_proportions[neighbor % 360] += prop
+
         scored = []
-        for qc, tone, chroma, hue, cnt in candidates:
-            prop = cnt / total_count if total_count else 0
-            prop_score = prop * 70.0
-            chroma_weight = 0.1 if chroma < 48.0 else 0.3
-            chroma_score = (chroma - 48.0) * chroma_weight
+        for qc, h_hct, c_hct, t_hct, hue_idx in quantized_hct:
+            # Filter noise: too dark, too light, or pure gray
+            if t_hct < 20 or t_hct > 92 or c_hct < 8.0:
+                continue
+            # Google Dislike filter: muddy yellow-green olive
+            if DislikeAnalyzer.is_disliked(h_hct, c_hct, t_hct):
+                continue
+            excited_prop = excited_proportions[hue_idx]
+            if excited_prop <= 0.01:
+                continue
+            prop_score = excited_prop * 70.0
+            chroma_weight = 0.1 if c_hct < 48.0 else 0.3
+            chroma_score = (c_hct - 48.0) * chroma_weight
             score = prop_score + chroma_score
-            scored.append((score, qc, hue))
+            scored.append((score, qc, h_hct))
+
+        if not scored:
+            return None, "tonal-spot"
 
         scored.sort(key=lambda item: item[0], reverse=True)
         best_color = scored[0][1]
@@ -375,7 +369,7 @@ def _extract_dominant_color_from_image(image_path: str) -> tuple[QColor | None, 
             scheme_type = "tonal-spot"
 
         return best_color, scheme_type
-    except Exception as e:
+    except (OSError, ValueError, TypeError, ZeroDivisionError, RuntimeError, AttributeError) as e:
         log.debug("Image dominant color extraction failed: %s", e)
         return None, "tonal-spot"
 
@@ -392,8 +386,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                         p = line.split("=", 1)[1].strip()
                         if p and os.path.isfile(p):
                             return p
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as e:
+            log.debug("hyprctl wallpaper detection failed: %s", e)
 
     # 2. SWWW CLI
     if shutil.which("swww"):
@@ -405,8 +399,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                     p = m.group(1).strip()
                     if p and os.path.isfile(p):
                         return p
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as e:
+            log.debug("swww wallpaper detection failed: %s", e)
 
     # 3. GNOME / Cinnamon / MATE / XFCE desktop settings
     if shutil.which("gsettings"):
@@ -424,8 +418,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                         raw = raw[7:]
                     if raw and os.path.isfile(raw):
                         return raw
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as e:
+                log.debug("gsettings wallpaper detection failed (%s): %s", schema, e)
 
     if shutil.which("xfconf-query"):
         try:
@@ -437,8 +431,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                 p = res.stdout.strip()
                 if p and os.path.isfile(p):
                     return p
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as e:
+            log.debug("xfconf-query wallpaper detection failed: %s", e)
 
     # 4. Standard tiling and desktop configs (Hyprland, Waypaper, Feh, Pywal, Nitrogen, Sway, KDE)
     config_candidates = [
@@ -466,8 +460,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                     wp = jd.get("wallpaper") or jd.get("wallpaper_path") or jd.get("background")
                     if wp and isinstance(wp, str) and os.path.isfile(os.path.expanduser(wp)):
                         return os.path.expanduser(wp)
-                except Exception:
-                    pass
+                except (ValueError, TypeError, AttributeError) as e:
+                    log.debug("Failed to parse JSON wallpaper config %s: %s", conf, e)
 
             # Check single path file (e.g. ~/.cache/wal/wal)
             first_line = content.splitlines()[0].strip() if content.splitlines() else ""
@@ -493,8 +487,8 @@ def _detect_linux_wallpaper_path() -> str | None:
                     p = p[7:]
                 if p and os.path.isfile(p):
                     return p
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            log.debug("Failed to read wallpaper config %s: %s", conf, e)
 
     return None
 
@@ -505,6 +499,35 @@ _WALLPAPER_ACCENT_CACHE: dict[str, object] = {
     "spec": None,
     "result": None,
 }
+
+
+_MATUGEN_SCHEME_TYPES = frozenset({
+    "scheme-content",
+    "scheme-expressive",
+    "scheme-fidelity",
+    "scheme-fruit-salad",
+    "scheme-monochrome",
+    "scheme-neutral",
+    "scheme-rainbow",
+    "scheme-tonal-spot",
+    "scheme-vibrant",
+    "scheme-smart",
+})
+
+
+def _normalize_matugen_scheme_type(preferred: str | None) -> str | None:
+    """Map desktop palette preference to a valid matugen --type value, or None for auto/unknown."""
+    if not preferred or not isinstance(preferred, str):
+        return None
+    val = preferred.strip().lower()
+    if val in ("auto", "default"):
+        return None
+    if val in _MATUGEN_SCHEME_TYPES:
+        return val
+    prefixed = f"scheme-{val}"
+    if prefixed in _MATUGEN_SCHEME_TYPES:
+        return prefixed
+    return None
 
 
 def get_linux_wallpaper_accent_color(spec: str = SPEC_2021) -> tuple[QColor | None, str, dict | None]:
@@ -537,10 +560,10 @@ def get_linux_wallpaper_accent_color(spec: str = SPEC_2021) -> tuple[QColor | No
     matugen_bin = shutil.which("matugen") or ("/usr/sbin/matugen" if os.path.isfile("/usr/sbin/matugen") else None)
     if matugen_bin and spec != SPEC_2025:
         try:
-            preferred = _get_preferred_scheme_type()
+            matugen_type = _normalize_matugen_scheme_type(_get_preferred_scheme_type())
             cmd = [matugen_bin, "image", wp_path, "--dry-run", "-j", "hex", "--source-color-index", "0", "--mode", "dark"]
-            if preferred:
-                cmd.extend(["--type", preferred])
+            if matugen_type:
+                cmd.extend(["--type", matugen_type])
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
             if res.returncode == 0:
                 d = json.loads(res.stdout)
@@ -553,7 +576,8 @@ def get_linux_wallpaper_accent_color(spec: str = SPEC_2021) -> tuple[QColor | No
                     "surface", "surface_dim", "surface_bright", "surface_container_lowest",
                     "surface_container_low", "surface_container", "surface_container_high",
                     "surface_container_highest", "surface_variant", "on_surface", "on_surface_variant",
-                    "outline", "outline_variant", "error", "on_error", "error_container", "on_error_container"
+                    "outline", "outline_variant", "error", "on_error", "error_container", "on_error_container",
+                    "inverse_surface", "inverse_on_surface", "inverse_primary", "scrim", "shadow"
                 ]:
                     role_info = c_dict.get(k, {})
                     if isinstance(role_info, dict):
@@ -565,8 +589,10 @@ def get_linux_wallpaper_accent_color(spec: str = SPEC_2021) -> tuple[QColor | No
                     if hex_val and isinstance(hex_val, str) and hex_val.startswith("#"):
                         tokens[k] = hex_val
                 if "primary" in tokens and "surface" in tokens:
-                    result = (QColor(tokens["primary"]), preferred or "neutral", tokens)
-        except Exception as e:
+                    result = (QColor(tokens["primary"]), matugen_type or "tonal-spot", tokens)
+            else:
+                log.debug("Matugen dry-run failed (rc=%d): %s", res.returncode, res.stderr.strip())
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError) as e:
             log.debug("Matugen dry-run extraction failed: %s", e)
 
     if result[0] is None:
@@ -580,6 +606,27 @@ def get_linux_wallpaper_accent_color(spec: str = SPEC_2021) -> tuple[QColor | No
     _WALLPAPER_ACCENT_CACHE["spec"] = spec
     _WALLPAPER_ACCENT_CACHE["result"] = result
     return result
+
+
+def _blend_hex(base_hex: str, overlay_hex: str, alpha: float) -> str:
+    """Composite overlay_hex with alpha over base_hex (linear light interpolation)."""
+    c_base = QColor(base_hex)
+    c_over = QColor(overlay_hex)
+    if not c_base.isValid() or not c_over.isValid():
+        return base_hex
+    t = max(0.0, min(1.0, alpha))
+    r_lin = _linearize(c_base.red()) + (_linearize(c_over.red()) - _linearize(c_base.red())) * t
+    g_lin = _linearize(c_base.green()) + (_linearize(c_over.green()) - _linearize(c_base.green())) * t
+    b_lin = _linearize(c_base.blue()) + (_linearize(c_over.blue()) - _linearize(c_base.blue())) * t
+    return QColor(_delinearize(r_lin), _delinearize(g_lin), _delinearize(b_lin)).name()
+
+
+def _hex_to_rgba(hex_color: str, alpha: float) -> str:
+    """Format hex_color as CSS rgba(r, g, b, alpha)."""
+    c = QColor(hex_color)
+    if not c.isValid():
+        return f"rgba(255, 255, 255, {alpha})"
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha})"
 
 
 class M3Theme:
@@ -598,6 +645,7 @@ class M3Theme:
         self.on_primary = "#381E72"
         self.primary_container = "#4F378B"
         self.on_primary_container = "#EADDFF"
+        self.inverse_primary = "#6750A4"
 
         self.secondary = "#CCC2DC"
         self.on_secondary = "#332D41"
@@ -617,11 +665,16 @@ class M3Theme:
         self.surface_container = "#211F26"
         self.surface_container_high = "#2B2930"
         self.surface_container_highest = "#36343B"
+        self.surface_variant = "#49454F"
+        self.surface_elevated = "#2B2930"
 
         self.on_surface = "#E6E0E9"
         self.on_surface_variant = "#CAC4D0"
         self.outline = "#938F99"
         self.outline_variant = "#49454F"
+
+        self.inverse_surface = "#E6E0E9"
+        self.inverse_on_surface = "#313033"
 
         self.error = "#F2B8B5"
         self.on_error = "#601410"
@@ -631,10 +684,15 @@ class M3Theme:
         self.success = "#81C784"
         self.on_success = "#1B5E20"
         self.success_container = "#2E7D32"
+        self.on_success_container = "#C8E6C9"
 
         self.warning = "#F1C047"
         self.on_warning = "#422C00"
         self.warning_container = "#5F4100"
+        self.on_warning_container = "#FFE082"
+
+        self.scrim = "#000000"
+        self.shadow = "#000000"
 
     def get_swatch_quadrant_colors(self) -> list[str]:
         """Return [top_right, top_left, bottom_left, bottom_right] colors for dynamic theme swatch circle."""
@@ -710,6 +768,41 @@ class M3Theme:
                     log.info("Applying dynamic theme from Linux desktop tokens")
                     for k, v in tokens.items():
                         setattr(self, k, v)
+
+                    # Harmonize semantic status tokens (success*, warning*) and derived roles
+                    # with the active wallpaper accent seed, instead of leaving previous theme values.
+                    seed_color = accent if (accent and hasattr(accent, "isValid") and accent.isValid()) else QColor(tokens.get("primary", "#D0BCFF"))
+                    seed_hue, seed_chroma, _ = rgb_to_hct(seed_color.red(), seed_color.green(), seed_color.blue())
+
+                    success = (150.0, 60.0)
+                    warning_hue = (
+                        _harmonize_hue(_STATUS_WARNING_HUE, seed_hue, _STATUS_HUE_HARMONIZE_DEG)
+                        if seed_chroma >= 8.0
+                        else _STATUS_WARNING_HUE
+                    )
+                    warning = (warning_hue, 65.0)
+
+                    self.success = _palette_tone(success[0], success[1], 80).name()
+                    self.on_success = _palette_tone(success[0], success[1], 20).name()
+                    self.success_container = _palette_tone(success[0], success[1], 30).name()
+                    self.on_success_container = _palette_tone(success[0], success[1], 90).name()
+
+                    self.warning = _palette_tone(warning[0], warning[1], 80).name()
+                    self.on_warning = _palette_tone(warning[0], warning[1], 20).name()
+                    self.warning_container = _palette_tone(warning[0], warning[1], 30).name()
+                    self.on_warning_container = _palette_tone(warning[0], warning[1], 90).name()
+
+                    self.surface_elevated = getattr(self, "surface_container_high", "#2B2930")
+                    if not hasattr(self, "inverse_surface") or not self.inverse_surface:
+                        self.inverse_surface = getattr(self, "on_surface", "#E6E0E9")
+                    if not hasattr(self, "inverse_on_surface") or not self.inverse_on_surface:
+                        self.inverse_on_surface = getattr(self, "surface_container_lowest", "#141218")
+                    if not hasattr(self, "inverse_primary") or not self.inverse_primary:
+                        self.inverse_primary = getattr(self, "primary_container", "#4F378B")
+                    if not hasattr(self, "scrim") or not self.scrim:
+                        self.scrim = "#000000"
+                    if not hasattr(self, "shadow") or not self.shadow:
+                        self.shadow = "#000000"
                     return
 
                 if accent and hasattr(accent, "isValid") and accent.isValid():
@@ -770,7 +863,8 @@ class M3Theme:
         SPEC_2021 keeps the seed hue more saturated; SPEC_2025 uses the
         M3 Expressive palette recipe with rotated tertiary/error hues.
         """
-        _, seed_chroma, seed_hue = _rgb_to_lch(seed)
+        seed_hue, seed_chroma, _ = rgb_to_hct(seed.red(), seed.green(), seed.blue())
+        seed_lab_hue = _rgb_to_lch(seed)[2]
         is_2025 = self.spec == SPEC_2025
         is_blue = 250.0 <= seed_hue < 270.0
 
@@ -830,14 +924,18 @@ class M3Theme:
         # For yellow/olive/green hues (40-140 deg in CIELAB), dark neutral tones
         # with chroma > 3 look like murky swamp mud. Clamp neutral chroma so
         # dark surfaces remain clean, elegant charcoal with a gentle warm tint.
-        if 40.0 <= seed_hue <= 140.0:
+        if 40.0 <= seed_lab_hue <= 140.0:
             neutral_chroma = min(neutral_chroma, 2.0)
             neutral_variant_chroma = min(neutral_variant_chroma, 3.5)
 
-        # Google Material Dislike rule: yellow-green / olive hues (88 to 115 deg)
-        # look sickly when oversaturated, so clamp primary chroma to avoid mustard:
-        if 88.0 <= seed_hue <= 115.0:
-            primary_chroma = min(primary_chroma, 16.0)
+        # Achromatic seeds (black, white, neutral gray) have no meaningful hue
+        # (CAM16 hue defaults to 0 deg, which would tint the palette pink).
+        if seed_chroma < 4.0:
+            primary_chroma = 0.0
+            secondary_chroma = 0.0
+            tertiary_chroma = 0.0
+            neutral_chroma = 0.0
+            neutral_variant_chroma = 0.0
 
         primary = (seed_hue, primary_chroma)
         secondary = (seed_hue, secondary_chroma)
@@ -924,10 +1022,19 @@ class M3Theme:
         self.success = tone(success, 80)
         self.on_success = tone(success, 20)
         self.success_container = tone(success, 30)
+        self.on_success_container = tone(success, 90)
 
         self.warning = tone(warning, 80)
         self.on_warning = tone(warning, 20)
         self.warning_container = tone(warning, 30)
+        self.on_warning_container = tone(warning, 90)
+
+        self.surface_elevated = self.surface_container_high
+        self.inverse_surface = tone(neutral, 90)
+        self.inverse_on_surface = tone(neutral, 20)
+        self.inverse_primary = tone(primary, 40)
+        self.scrim = "#000000"
+        self.shadow = "#000000"
 
         if self.is_amoled:
             # Gray seed has no hue; tonal engine would tint accent greenish.
@@ -935,11 +1042,23 @@ class M3Theme:
             self.on_primary = "#000000"
             self.primary_container = "#2E2E2E"
             self.on_primary_container = "#FFFFFF"
+            self.inverse_primary = "#2E2E2E"
 
             self.secondary = "#C7C7C7"
             self.on_secondary = "#1B1B1B"
             self.secondary_container = "#2E2E2E"
             self.on_secondary_container = "#F5F5F5"
+
+            self.tertiary = "#E0E0E0"
+            self.on_tertiary = "#1B1B1B"
+            self.tertiary_container = "#2E2E2E"
+            self.on_tertiary_container = "#F5F5F5"
+
+            self.surface_elevated = "#1C1C1C"
+            self.inverse_surface = "#F2F2F2"
+            self.inverse_on_surface = "#121212"
+            self.scrim = "#000000"
+            self.shadow = "#000000"
 
             self.on_surface = "#F2F2F2"
             self.on_surface_variant = "#B8B8B8"
@@ -948,7 +1067,11 @@ class M3Theme:
 
     def get_button_style(self, variant="filled") -> str:
         """Return Material 3 button stylesheet for various roles."""
+        disabled_bg = _hex_to_rgba(self.on_surface, 0.12)
+        disabled_fg = _hex_to_rgba(self.on_surface, 0.38)
         if variant == "filled":
+            hover_bg = _blend_hex(self.primary, self.on_primary, 0.08)
+            pressed_bg = _blend_hex(self.primary, self.on_primary, 0.12)
             return f"""
                 QPushButton {{
                     background-color: {self.primary};
@@ -962,18 +1085,21 @@ class M3Theme:
                     outline: none;
                 }}
                 QPushButton:hover {{
-                    background-color: {self.on_surface_variant};
-                    color: {self.surface};
+                    background-color: {hover_bg};
+                    color: {self.on_primary};
                 }}
                 QPushButton:pressed {{
-                    background-color: {self.outline};
+                    background-color: {pressed_bg};
+                    color: {self.on_primary};
                 }}
                 QPushButton:disabled {{
-                    background-color: rgba(255, 255, 255, 0.12);
-                    color: rgba(255, 255, 255, 0.38);
+                    background-color: {disabled_bg};
+                    color: {disabled_fg};
                 }}
             """
         elif variant == "tonal":
+            hover_bg = _blend_hex(self.secondary_container, self.on_secondary_container, 0.08)
+            pressed_bg = _blend_hex(self.secondary_container, self.on_secondary_container, 0.12)
             return f"""
                 QPushButton {{
                     background-color: {self.secondary_container};
@@ -987,14 +1113,21 @@ class M3Theme:
                     outline: none;
                 }}
                 QPushButton:hover {{
-                    background-color: {self.surface_container_highest};
+                    background-color: {hover_bg};
+                    color: {self.on_secondary_container};
                 }}
                 QPushButton:pressed {{
-                    background-color: {self.primary_container};
-                    color: {self.on_primary_container};
+                    background-color: {pressed_bg};
+                    color: {self.on_secondary_container};
+                }}
+                QPushButton:disabled {{
+                    background-color: {disabled_bg};
+                    color: {disabled_fg};
                 }}
             """
         elif variant == "text":
+            hover_bg = _hex_to_rgba(self.primary, 0.08)
+            pressed_bg = _hex_to_rgba(self.primary, 0.12)
             return f"""
                 QPushButton {{
                     color: {self.primary};
@@ -1008,13 +1141,22 @@ class M3Theme:
                     outline: none;
                 }}
                 QPushButton:hover {{
-                    background-color: rgba(255, 255, 255, 0.08);
+                    background-color: {hover_bg};
+                    color: {self.primary};
                 }}
                 QPushButton:pressed {{
-                    background-color: rgba(255, 255, 255, 0.14);
+                    background-color: {pressed_bg};
+                    color: {self.primary};
+                }}
+                QPushButton:disabled {{
+                    background-color: transparent;
+                    color: {disabled_fg};
                 }}
             """
         elif variant == "outlined":
+            hover_bg = _hex_to_rgba(self.primary, 0.08)
+            pressed_bg = _hex_to_rgba(self.primary, 0.12)
+            disabled_border = _hex_to_rgba(self.on_surface, 0.12)
             return f"""
                 QPushButton {{
                     background: transparent;
@@ -1028,8 +1170,19 @@ class M3Theme:
                     outline: none;
                 }}
                 QPushButton:hover {{
-                    background-color: rgba(255, 255, 255, 0.06);
+                    background-color: {hover_bg};
                     border-color: {self.primary};
+                    color: {self.primary};
+                }}
+                QPushButton:pressed {{
+                    background-color: {pressed_bg};
+                    border-color: {self.primary};
+                    color: {self.primary};
+                }}
+                QPushButton:disabled {{
+                    background-color: transparent;
+                    border-color: {disabled_border};
+                    color: {disabled_fg};
                 }}
             """
         return ""

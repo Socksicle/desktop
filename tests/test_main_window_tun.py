@@ -72,45 +72,19 @@ def test_platform_elevation_and_killswitch_rules(main_win, monkeypatch):
     assert tr("dlg.admin_title") in questions_win[0][0]
     assert len(elevate_win) == 1
 
-    # 2. Windows Kill Switch asks for UAC elevation
+    # 2. Kill switch is fully off: settings['killswitch'] = True does not trigger elevation
     main_win.settings["tun_mode"] = False
     main_win.settings["killswitch"] = True
     questions_ks = []
-    elevate_ks = []
     toggled = []
     monkeypatch.setattr(QMessageBox, "question", lambda p, t, txt, b, d: questions_ks.append((t, txt)) or QMessageBox.Yes)
-    monkeypatch.setattr("utils.platform_utils.elevate_restart", lambda: elevate_ks.append(True))
     monkeypatch.setattr(main_win.connection_manager, "toggle", lambda srv, connect: toggled.append((srv, connect)))
 
+    from PySide6.QtCore import QThreadPool
     main_win.toggle_connection(True)
-    assert len(questions_ks) == 1
-    assert tr("dlg.admin_ks_text") in questions_ks[0][1]
-    assert len(elevate_ks) == 1
-    assert toggled == []
-
-    # 3. Windows refuses Killswitch + TUN combo
-    main_win.settings["tun_mode"] = True
-    main_win.settings["killswitch"] = True
-    warnings_combo = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda p, t, txt: warnings_combo.append((t, txt)))
-
-    main_win.toggle_connection(True)
-    assert len(warnings_combo) == 1
-    assert tr("dlg.ks_tun_text") in warnings_combo[0][1]
-    assert toggled == []
-
-    # 4. Linux Kill Switch requires root
-    main_win.settings["tun_mode"] = False
-    main_win.settings["killswitch"] = True
-    monkeypatch.setattr("utils.platform_utils.sys.platform", "linux")
-    monkeypatch.setattr("sys.platform", "linux")
-    warnings_linux = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda p, t, txt: warnings_linux.append((t, txt)))
-
-    main_win.toggle_connection(True)
-    assert len(warnings_linux) == 1
-    assert tr("dlg.admin_ks_linux_text") in warnings_linux[0][1]
-    assert toggled == []
+    QThreadPool.globalInstance().waitForDone(2000)
+    assert questions_ks == []
+    assert len(toggled) == 1
 
 
 def test_connecting_animation_and_status(main_win):
@@ -294,3 +268,45 @@ def test_header_tun_badge_lifecycle_and_sync(main_win, monkeypatch, tmp_path):
     from ui.main_window import RoundedWindow
     win = RoundedWindow()
     assert win.header_bar.tun_bar.is_checked() is True
+
+
+def test_quit_app_hides_ui_immediately_and_cleans_up_off_thread(main_win, qapp, monkeypatch):
+    import threading
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtTest import QTest
+
+    win = main_win
+    win.show()
+    qapp.processEvents()
+
+    events = []
+    release_disconnect = threading.Event()
+
+    def fake_disconnect():
+        events.append(("disconnect_thread", threading.current_thread() is not threading.main_thread()))
+        release_disconnect.wait(timeout=2.0)
+
+    monkeypatch.setattr(win.connection_manager, "disconnect", fake_disconnect)
+    monkeypatch.setattr(win.tray_manager, "hide", lambda: events.append(("tray_hide", True)))
+    quit_calls = []
+    monkeypatch.setattr(QApplication, "quit", lambda: quit_calls.append(True))
+
+    win._quitting = False
+    win.quit_app()
+    # Window and tray must be hidden immediately before disconnect finishes
+    assert win.isHidden()
+    assert ("tray_hide", True) in events
+    assert quit_calls == []
+
+    # Re-entrant call is ignored while shutting down
+    win.quit_app()
+
+    release_disconnect.set()
+    for _ in range(150):
+        qapp.processEvents()
+        if quit_calls:
+            break
+        QTest.qWait(20)
+
+    assert ("disconnect_thread", True) in events
+    assert len(quit_calls) == 1

@@ -88,14 +88,23 @@ def test_connect_disconnect_ui_and_animation(main_win, qapp):
 
     rots = [btn._ring_frame(p)[0] for p in (0.4, 0.6, 0.8, 1.0)]
     assert rots == sorted(rots, reverse=True)
-    assert btn._ring_frame(1.0)[1] == pytest.approx(180.0)
-    assert btn._ring_frame(0.4)[1] == pytest.approx(115.0)
+    assert btn._ring_frame(1.0)[1] == pytest.approx(360.0)
+    assert btn._ring_frame(0.4)[1] == pytest.approx(btn._settle_start_sweep)
+
+    # M3 stretchy connecting arc expands and contracts across phase
+    btn._m3_phase = 0.0
+    _, s0 = btn._connecting_m3_arc()
+    btn._m3_phase = 0.25
+    _, s_mid = btn._connecting_m3_arc()
+    btn._m3_phase = 0.5
+    _, s_max = btn._connecting_m3_arc()
+    assert 20.0 <= s0 < s_mid < s_max <= 275.0
 
     # 5. Disconnect ring frames rotate clockwise and contract
     disc_rots = [btn._disconnect_ring_frame(p)[0] for p in (1.0, 0.7, 0.3, 0.0)]
     assert disc_rots == sorted(disc_rots, reverse=True)
-    assert btn._disconnect_ring_frame(1.0)[1] == pytest.approx(180.0)
-    assert btn._disconnect_ring_frame(0.0)[1] == pytest.approx(80.0)
+    assert btn._disconnect_ring_frame(1.0)[1] == pytest.approx(260.0)
+    assert btn._disconnect_ring_frame(0.0)[1] == pytest.approx(40.0)
 
     # 6. Paint rendering in all states without exceptions
     btn.set_connected(True, animated=False)

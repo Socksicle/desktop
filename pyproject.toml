@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "socksicle"
-version = "0.1.2-rc.1"
+version = "0.1.3"
 description = "Multi-protocol proxy client with a clean Material Design GUI supporting Shadowsocks, VLESS, VMess, and Hysteria 2"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,11 +34,50 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-cov>=4.0"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.4", "mypy>=1.10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+# Baseline ignores for pre-existing style noise; F821/E71x/etc. remain enforced.
+ignore = ["E402", "E501", "E701", "E702", "E731", "E741", "F401", "F811", "F841", "W292", "W293"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "ui.*",
+    "utils.connection_manager",
+    "utils.engines.engine_manager",
+    "utils.engines.linux_death_guard",
+    "utils.engines.proc_guard",
+    "utils.engines.singbox_engine",
+    "utils.engines.xray_engine",
+    "utils.hct",
+    "utils.icon_resolver",
+    "utils.icons",
+    "utils.ping",
+    "utils.platform_utils",
+    "utils.routing_rules",
+    "utils.server_filter",
+    "utils.startup_utils",
+    "utils.theme",
+    "utils.thp",
+    "utils.twinsock",
+    "utils.window_utils",
+]
+ignore_errors = true
 
 [project.urls]
 Homepage = "https://github.com/socksicle/desktop"

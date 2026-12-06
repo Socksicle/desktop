@@ -1,43 +1,23 @@
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QWidget
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
-from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QBrush, QPen
+from PySide6.QtCore import Qt, QPointF, QTimer, Signal
+from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor
 
-from utils.icons import pixmap, set_button_icon
+from utils.icons import pixmap, resolve_group_icon, set_button_icon, set_label_icon
 
 from .chevron_view import ChevronView
 from .elided_label import ElidedLabel
 from utils.i18n import tr
 
-_SPIN_FRAME_COUNT = 36
-_SPIN_INTERVAL_MS = 33
+_SPIN_FRAME_COUNT = 45
+_SPIN_INTERVAL_MS = 16
 
 
-class _SmoothIconTile(QFrame):
-    """Antialiased rounded squircle container for icon glyphs.
-
-    Replaces QSS border-radius to eliminate aliasing and jagged edges on curved borders.
-    """
-
-    def __init__(self, radius: float = 14.0, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(36, 36)
-        self._radius = radius
-        self._bg_color = QColor(255, 255, 255, 12)
-        self._border_color = QColor(255, 255, 255, 38)
-        self.setStyleSheet("background: transparent; border: none;")
-
-    def set_colors(self, bg: str | QColor, border: str | QColor):
-        self._bg_color = QColor(bg) if isinstance(bg, str) else bg
-        self._border_color = QColor(border) if isinstance(border, str) else border
-        self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        p.setPen(QPen(self._border_color, 1.0))
-        p.setBrush(QBrush(self._bg_color))
-        p.drawRoundedRect(rect, self._radius, self._radius)
+def _solid_icon(pm: QPixmap) -> QIcon:
+    """Keep the same tinted pixmap for both Normal and Disabled states."""
+    ic = QIcon()
+    ic.addPixmap(pm, QIcon.Normal, QIcon.Off)
+    ic.addPixmap(pm, QIcon.Disabled, QIcon.Off)
+    return ic
 
 
 class GroupHeaderCard(QFrame):
@@ -71,6 +51,7 @@ class GroupHeaderCard(QFrame):
         self._spin_frames: list[QIcon] = []
         self._spin_frame_index = 0
         self._spin_timer = QTimer(self)
+        self._spin_timer.setTimerType(Qt.PreciseTimer)
         self._spin_timer.setInterval(_SPIN_INTERVAL_MS)
         self._spin_timer.timeout.connect(self._spin_tick)
 
@@ -93,14 +74,12 @@ class GroupHeaderCard(QFrame):
         chevron_gap.setAttribute(Qt.WA_TransparentForMouseEvents)
         layout.addWidget(chevron_gap)
 
-        self.icon_tile = _SmoothIconTile(radius=14.0)
-        tile_layout = QVBoxLayout(self.icon_tile)
-        tile_layout.setContentsMargins(0, 0, 0, 0)
-        self.icon_label = QLabel(icon or "🌐")
+        self._icon_name = resolve_group_icon(icon, default="sub_bolt" if is_direct else "sub_public")
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(26, 26)
         self.icon_label.setAlignment(Qt.AlignCenter)
-        self.icon_label.setStyleSheet("font-size: 17px; background: transparent;")
-        tile_layout.addWidget(self.icon_label)
-        layout.addWidget(self.icon_tile, 0, Qt.AlignVCenter)
+        self.icon_label.setStyleSheet("background: transparent; border: none;")
+        layout.addWidget(self.icon_label, 0, Qt.AlignVCenter)
 
         text_box = QVBoxLayout()
         text_box.setContentsMargins(8, 0, 6, 0)
@@ -139,7 +118,7 @@ class GroupHeaderCard(QFrame):
 
     def _action_button(self, icon_name: str, tooltip: str, fallback: str = "") -> QPushButton:
         btn = QPushButton(fallback)
-        btn.setFixedSize(36, 36)
+        btn.setFixedSize(38, 38)
         btn.setFocusPolicy(Qt.NoFocus)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setToolTip(tooltip)
@@ -172,7 +151,7 @@ class GroupHeaderCard(QFrame):
             self._spin_timer.stop()
             self._spin_frame_index = 0
             if self._refresh_pixmap is not None and not self._refresh_pixmap.isNull():
-                self.btn_refresh.setIcon(QIcon(self._refresh_pixmap))
+                self.btn_refresh.setIcon(_solid_icon(self._refresh_pixmap))
             self.set_subtitle(self._refresh_base_subtitle)
 
     def showEvent(self, event):
@@ -198,7 +177,7 @@ class GroupHeaderCard(QFrame):
             return False
         step = 360.0 / _SPIN_FRAME_COUNT
         self._spin_frames = [
-            QIcon(self._rotated_refresh_pixmap(base, i * step))
+            _solid_icon(self._rotated_refresh_pixmap(base, i * step))
             for i in range(_SPIN_FRAME_COUNT)
         ]
         return True
@@ -303,6 +282,10 @@ class GroupHeaderCard(QFrame):
         self.sub_label.setText(text)
         self.sub_label.setVisible(bool(text))
 
+    def _apply_group_icon(self):
+        accent_hex = getattr(self.theme, "primary", "#D0BCFF") if self.theme else "#D0BCFF"
+        set_label_icon(self.icon_label, self._icon_name, accent_hex, 22)
+
     def update_group(self, title: str, icon: str, subtitle: str = "",
                      is_direct: bool = False, is_pinned: bool = False):
         """Rebind the card to (possibly new) group data without recreating widgets.
@@ -314,7 +297,8 @@ class GroupHeaderCard(QFrame):
         self.is_direct = is_direct
         self.is_pinned = is_pinned
         self.name_label.setText(title or "")
-        self.icon_label.setText(icon or "🌐")
+        self._icon_name = resolve_group_icon(icon, default="sub_bolt" if is_direct else "sub_public")
+        self._apply_group_icon()
         self.set_subtitle(subtitle or "")
         self.btn_refresh.setVisible(not is_direct)
         self.btn_more.setVisible(not is_direct)
@@ -336,7 +320,7 @@ class GroupHeaderCard(QFrame):
             }}
         """)
         self.chevron.set_color(muted_hex)
-        self.icon_tile.set_colors(surface_high, QColor(255, 255, 255, 38))
+        self._apply_group_icon()
         self.name_label.setStyleSheet(
             f"color: {text_hex}; font-size: 14.5px; font-weight: bold; background: transparent;")
         self.sub_label.setStyleSheet(
@@ -347,7 +331,7 @@ class GroupHeaderCard(QFrame):
                 color: {muted_hex};
                 background: transparent;
                 border: none;
-                border-radius: 18px;
+                border-radius: 19px;
                 font-size: 15px;
                 outline: none;
             }}
@@ -367,8 +351,8 @@ class GroupHeaderCard(QFrame):
         for btn in (self.btn_ping, self.btn_refresh, self.btn_more):
             btn.setStyleSheet(btn_style)
             set_button_icon(btn, btn.property("iconName"),
-                            muted_hex, 18, btn.property("iconFallback") or "")
-        self._refresh_pixmap = pixmap("refresh", muted_hex, 18)
+                            muted_hex, 19, btn.property("iconFallback") or "")
+        self._refresh_pixmap = pixmap("refresh", muted_hex, 19)
         self._spin_frames = []
         self._spin_frame_index = 0
         if self._refreshing:

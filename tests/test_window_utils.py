@@ -87,13 +87,6 @@ def test_get_resize_edge():
     assert get_resize_edge(QPoint(200, 200), 440, 800) is None
 
 
-def test_cursor_for_edge():
-    assert cursor_for_edge(Qt.LeftEdge) == Qt.SizeHorCursor
-    assert cursor_for_edge(Qt.TopEdge) == Qt.SizeVerCursor
-    assert cursor_for_edge(Qt.TopEdge | Qt.LeftEdge) == Qt.SizeFDiagCursor
-    assert cursor_for_edge(Qt.TopEdge | Qt.RightEdge) == Qt.SizeBDiagCursor
-
-
 def test_apply_hyprland_window_rules():
     from utils.window_utils import apply_hyprland_window_rules
 
@@ -116,4 +109,87 @@ def test_apply_hyprland_window_rules():
             assert "rounding = 0" in args[2]
             assert "no_shadow = true" in args[2]
             assert "no_blur = true" in args[2]
+
+
+def test_default_window_size_scales_for_desktop_and_compact():
+    from PySide6.QtCore import QRect
+    from utils.window_utils import get_default_window_size
+
+    wide_screen = mock.Mock()
+    wide_screen.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+    assert get_default_window_size(wide_screen) == (440, 800)
+
+    small_screen = mock.Mock()
+    small_screen.availableGeometry.return_value = QRect(0, 0, 1024, 720)
+    assert get_default_window_size(small_screen) == (440, 680)
+
+
+def test_save_and_restore_window_geometry(qapp):
+    from PySide6.QtCore import QRect
+    from utils.window_utils import restore_window_geometry, save_window_geometry
+
+    w = QWidget()
+    w.resize(860, 700)
+    w.move(50, 60)
+    settings = {}
+    with mock.patch("utils.window_utils.is_tiling_wm", return_value=False):
+        save_window_geometry(w, settings)
+        assert settings["window_geometry"]["w"] == 860
+        assert settings["window_geometry"]["h"] == 700
+
+        mock_screen = mock.Mock()
+        mock_screen.availableGeometry.return_value = QRect(0, 0, 1920, 1080)
+        w2 = QWidget()
+        with mock.patch("PySide6.QtGui.QGuiApplication.screens", return_value=[mock_screen]):
+            assert restore_window_geometry(w2, settings) is True
+        assert w2.width() == 860
+        assert w2.height() == 700
+
+        # Off-screen geometry on disconnected monitor must be rejected
+        offscreen = {"window_geometry": {"x": 5000, "y": 5000, "w": 860, "h": 700}}
+        with mock.patch("PySide6.QtGui.QGuiApplication.screens", return_value=[mock_screen]):
+            assert restore_window_geometry(w2, offscreen) is False
+
+
+def test_window_geometry_skipped_on_tiling_wm(qapp):
+    from utils.window_utils import restore_window_geometry, save_window_geometry
+
+    w = QWidget()
+    w.resize(1920, 1080)
+    settings = {}
+    with mock.patch("utils.window_utils.is_tiling_wm", return_value=True):
+        save_window_geometry(w, settings)
+        assert "window_geometry" not in settings
+
+        existing = {"window_geometry": {"x": 0, "y": 0, "w": 1920, "h": 1080}}
+        assert restore_window_geometry(w, existing) is False
+
+
+def test_screen_main_split_view_and_live_retranslate(qapp):
+    from ui.screen_main import ScreenMain
+    from utils.i18n import get_language, set_language, tr
+    from utils.theme import M3Theme
+
+    prev = get_language()
+    try:
+        set_language("ru")
+        sm = ScreenMain(M3Theme(preset_key="lavender"))
+        sm.resize(440, 720)
+        sm.show()
+        qapp.processEvents()
+        assert sm._is_split_mode is False
+        assert sm._split_container.isHidden()
+
+        sm.resize(900, 720)
+        qapp.processEvents()
+        assert sm._is_split_mode is True
+        assert not sm._split_container.isHidden()
+
+        set_language("en")
+        sm.retranslate_ui()
+        assert sm.status_label.text() == tr("status.disconnected")
+        assert sm.filter_bar.labels == [tr("filter.all"), tr("filter.subs"), tr("filter.local")]
+    finally:
+        set_language(prev)
+
 

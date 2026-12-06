@@ -7,6 +7,7 @@ Windows-only feature does not apply.
 """
 import argparse
 import logging
+import os
 import sys
 
 from utils.startup_utils import (  # noqa: E402
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from PySide6.QtGui import QIcon
 
 from ui.main_window import RoundedWindow
-from utils.platform_utils import get_app_dir
+from utils.platform_utils import elevate_restart, get_app_dir, is_admin, is_windows
 
 
 def _apply_platform_style(app):
@@ -82,7 +83,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Run the sing-box core with full debug logging",
+        help="Run with debug logging and bypass single-instance/core cleanup checks",
     )
     parser.add_argument(
         "--restarted",
@@ -94,6 +95,16 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            pass
+    if sys.stderr is None:
+        try:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            pass
     args = parse_args(argv)
     if args.debug:
         from utils.engines import singbox_config
@@ -101,42 +112,65 @@ def main(argv=None):
     initialize()
     apply_high_dpi_policy()
 
+    if is_windows() and not args.restarted and not is_admin():
+        try:
+            from utils.startup_utils import _read_settings_file
+            if bool(_read_settings_file().get("run_as_admin", False)):
+                elevate_restart()
+        except (OSError, ValueError) as e:
+            logging.getLogger("startup").debug("Run-as-admin check skipped: %s", e)
+
     # Single-instance guard: refuse a second instance before it can race on
     # local port binds, PID markers, or settings.json writes.
-    # If restarted with elevation, allow up to 2 seconds for the closing parent
-    # process to release the lock file.
-    lock_timeout_ms = 2000 if getattr(args, "restarted", False) else 0
-    instance_lock = acquire_single_instance_lock(timeout_ms=lock_timeout_ms)
+    # Bypassed in --debug mode so UI changes can be tested alongside a live VPN.
+    if args.debug:
+        instance_lock = None
+    else:
+        lock_timeout_ms = 2000 if getattr(args, "restarted", False) else 0
+        instance_lock = acquire_single_instance_lock(timeout_ms=lock_timeout_ms)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Socksicle")
     app.setDesktopFileName(desktop_file_name())
 
-    if instance_lock is None:
-        if not args.minimized and notify_running_instance():
-            logging.getLogger("startup").info("Existing instance notified to activate; exiting.")
+    if args.debug:
+        single_instance_server = None
+    else:
+        if instance_lock is None:
+            if not args.minimized and notify_running_instance():
+                logging.getLogger("startup").info("Existing instance notified to activate; exiting.")
+                sys.exit(0)
+            if args.minimized:
+                sys.exit(0)
+            apply_language_from_settings()
+            show_already_running()
             sys.exit(0)
-        if args.minimized:
-            sys.exit(0)
-        apply_language_from_settings()
-        show_already_running()
-        sys.exit(0)
-    app._instance_lock = instance_lock  # holds the lock until process exit
-    single_instance_server = setup_single_instance_server(app)
+        app._instance_lock = instance_lock  # holds the lock until process exit
+        single_instance_server = setup_single_instance_server(app)
 
     configure_pixmap_cache()
     _apply_platform_style(app)
+    from utils.font_utils import apply_app_font_smoothing
+    apply_app_font_smoothing(app)
 
     icon_path = get_app_dir() / "icon.svg"
     if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+        try:
+            from utils.icons import app_icon
+            from utils.theme import M3Theme
+            ic = app_icon(M3Theme(), icon_path=icon_path)
+            app.setWindowIcon(ic if (ic is not None and not getattr(ic, "isNull", lambda: False)()) else QIcon(str(icon_path)))
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError) as e:
+            logging.getLogger("startup").debug("Failed to apply themed app icon, falling back: %s", e)
+            app.setWindowIcon(QIcon(str(icon_path)))
 
     if find_usable_backend() is None:
         show_backend_missing()
         sys.exit(1)
 
-    from utils.engines.engine_manager import cleanup_stale_core_processes
-    cleanup_stale_core_processes()
+    if not args.debug:
+        from utils.engines.engine_manager import cleanup_stale_core_processes
+        cleanup_stale_core_processes()
 
     window = RoundedWindow()
     install_native_handlers(app, window)
@@ -159,9 +193,6 @@ def main(argv=None):
             window.show()
     else:
         window.show()
-
-    from utils.font_utils import init_app_fonts
-    QTimer.singleShot(50, init_app_fonts)
 
     try:
         sys.exit(app.exec())

@@ -9,9 +9,10 @@ from collections import OrderedDict
 import logging
 import os
 from pathlib import Path
+import re
 
 from PySide6.QtCore import QByteArray, QSize, QRectF, Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QPixmap, QColor, QPainter
 from PySide6.QtSvg import QSvgRenderer
 
 from utils.platform_utils import get_app_dir, get_config_dir
@@ -26,6 +27,7 @@ _ICONS_DIR = get_app_dir() / "assets" / "icons"
 # switch via clear_cache() instead of lingering until eviction.
 _PIXMAP_CACHE_MAX = 64
 _pixmap_cache: OrderedDict[tuple[str, str, int], QPixmap] = OrderedDict()
+_app_icon_cache: dict[tuple[str, str], QIcon] = {}
 
 
 
@@ -157,6 +159,151 @@ def svg_file(name: str, color_hex: str) -> str | None:
         return None
 
 
+def _tint_app_icon_svg(svg_text: str, primary_hex: str, container_hex: str) -> str:
+    """Tint the 2-facet application icon SVG with active accent and container colors."""
+    if re.search(r"(?i)#6750a4", svg_text):
+        out = re.sub(r"(?i)#6750a4", primary_hex, svg_text)
+        return re.sub(r"(?i)#4b3fa3", container_hex, out)
+    if re.search(r"(?i)#352c83", svg_text):
+        out = re.sub(r"(?i)#4b3fa3", primary_hex, svg_text)
+        return re.sub(r"(?i)#352c83", container_hex, out)
+
+    colors: list[str] = []
+    for m in re.finditer(r"""(?:fill|stroke)\s*=\s*["'](#(?:[0-9a-fA-F]{3,8}))["']""", svg_text):
+        c = m.group(1).lower()
+        if c not in colors and c != "none":
+            colors.append(c)
+    out = svg_text
+    if len(colors) >= 1:
+        out = re.sub(re.escape(colors[0]), primary_hex, out, flags=re.IGNORECASE)
+    if len(colors) >= 2:
+        out = re.sub(re.escape(colors[1]), container_hex, out, flags=re.IGNORECASE)
+    return out
+
+
+def app_icon(theme=None, icon_path: Path | str | None = None) -> QIcon:
+    """Build a multi-resolution themed QIcon tinted with the active accent color."""
+    if theme is not None and hasattr(theme, "primary"):
+        primary_hex = getattr(theme, "primary", "#D0BCFF")
+        container_hex = getattr(theme, "primary_container", None)
+    elif isinstance(theme, str) and theme.startswith("#"):
+        primary_hex = theme
+        container_hex = None
+    elif isinstance(theme, str):
+        from utils.theme import M3Theme
+        t = M3Theme(preset_key=theme)
+        primary_hex = getattr(t, "primary", "#D0BCFF")
+        container_hex = getattr(t, "primary_container", None)
+    else:
+        primary_hex = "#D0BCFF"
+        container_hex = "#4F378B"
+
+    if not container_hex:
+        c = QColor(primary_hex)
+        container_hex = c.darker(140).name() if c.isValid() else "#4F378B"
+
+    cache_key = (primary_hex.lower(), container_hex.lower())
+    if cache_key in _app_icon_cache:
+        cached = _app_icon_cache[cache_key]
+        if not cached.isNull():
+            return cached
+
+    path = Path(icon_path) if icon_path else (get_app_dir() / "icon.svg")
+    if not path.is_file():
+        path = Path("icon.svg")
+    if not path.is_file():
+        return QIcon()
+
+    from PySide6.QtGui import QGuiApplication
+    if QGuiApplication.instance() is None:
+        return QIcon(str(path))
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        tinted_text = _tint_app_icon_svg(raw_text, primary_hex, container_hex)
+        renderer = QSvgRenderer(QByteArray(tinted_text.encode("utf-8")))
+        if not renderer.isValid():
+            return QIcon(str(path))
+
+        result = QIcon()
+        for size in (16, 24, 32, 48, 64, 128, 256):
+            pm = QPixmap(size, size)
+            pm.fill(Qt.transparent)
+            painter = QPainter(pm)
+            try:
+                renderer.render(painter, QRectF(0, 0, size, size))
+            finally:
+                painter.end()
+            if not pm.isNull():
+                result.addPixmap(pm)
+
+        if not result.isNull():
+            _app_icon_cache[cache_key] = result
+        return result
+    except Exception as e:
+        log.warning("Failed to render themed app icon: %s", e)
+        return QIcon(str(path))
+
+
 def clear_cache() -> None:
     """Drop rendered pixmaps (theme switch, tests)."""
     _pixmap_cache.clear()
+    _app_icon_cache.clear()
+
+
+SUB_ICON_NAMES: tuple[str, ...] = (
+    "sub_public",
+    "sub_bolt",
+    "sub_rocket_launch",
+    "sub_shield",
+    "sub_cloud",
+    "sub_dns",
+    "sub_lock",
+    "sub_star",
+    "sub_explore",
+    "sub_diamond",
+    "sub_satellite_alt",
+    "sub_vpn_key",
+    "sub_hub",
+    "sub_speed",
+    "sub_language",
+)
+
+_LEGACY_EMOJI_TO_ICON: dict[str, str] = {
+    "🌐": "sub_public",
+    "🌍": "sub_language",
+    "🌎": "sub_language",
+    "🌏": "sub_language",
+    "⚡": "sub_bolt",
+    "🚀": "sub_rocket_launch",
+    "🛸": "sub_rocket_launch",
+    "🛡": "sub_shield",
+    "☁": "sub_cloud",
+    "🖥": "sub_dns",
+    "🔒": "sub_lock",
+    "🕶": "sub_lock",
+    "⭐": "sub_star",
+    "🌟": "sub_star",
+    "💫": "sub_star",
+    "✨": "sub_star",
+    "🧭": "sub_explore",
+    "💎": "sub_diamond",
+    "🔮": "sub_diamond",
+    "🛰": "sub_satellite_alt",
+    "🔑": "sub_vpn_key",
+    "🔥": "sub_hub",
+    "💥": "sub_hub",
+    "🎯": "sub_speed",
+}
+
+
+def resolve_group_icon(raw: str | None, default: str = "sub_public") -> str:
+    """Map a stored subscription/group icon (SVG name or legacy emoji) to an SVG icon name."""
+    if not isinstance(raw, str):
+        return default
+    cleaned = raw.strip().replace("\ufe0f", "")
+    if not cleaned:
+        return default
+    if cleaned in SUB_ICON_NAMES:
+        return cleaned
+    return _LEGACY_EMOJI_TO_ICON.get(cleaned, default)

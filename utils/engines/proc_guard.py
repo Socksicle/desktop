@@ -89,7 +89,7 @@ def _win_process_alive(pid: int) -> bool:
     except (AttributeError, OSError, ValueError, OverflowError):
         return False
     if handle is None:
-        # No such process — unless it exists but denies access (e.g. elevated).
+        # No such process - unless it exists but denies access (e.g. elevated).
         return _win_last_error() == ERROR_ACCESS_DENIED
     try:
         code = _win_process_exit_code(handle)

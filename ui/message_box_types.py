@@ -91,7 +91,7 @@ def resolve_theme(parent=None, theme=None):
     try:
         from utils.theme import M3Theme
         return M3Theme()
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         return None
 
 
@@ -123,7 +123,7 @@ def get_card_stylesheet(theme) -> str:
         QTextEdit#msgBoxInformative {{
             background-color: {lowest}; color: {txt};
             border: 1px solid {outline}; border-radius: 14px; padding: 10px;
-            font-family: 'Segoe UI', 'Consolas', sans-serif;
+            font-family: 'Google Sans', 'Segoe UI', 'Consolas', sans-serif;
             font-size: 12.5px; outline: none;
             selection-background-color: {primary};
             selection-color: {on_primary};
@@ -218,7 +218,7 @@ def _parse_badge_color(val: str | QColor, fallback: str = "#4A4458") -> QColor:
                 r, g, b = int(parts[0]), int(parts[1]), int(parts[2])
                 a = float(parts[3])
                 return QColor(r, g, b, int(a * 255 if a <= 1.0 else a))
-            except Exception:
+            except (ValueError, IndexError, TypeError):
                 pass
     return QColor(fallback)
 
@@ -271,7 +271,8 @@ class BadgeWidget(QWidget):
             font = painter.font()
             font.setPointSize(15)
             font.setBold(True)
-            font.setFamily("Segoe UI, sans-serif")
+            from utils.font_utils import UI_FONT_FAMILIES
+            font.setFamilies(UI_FONT_FAMILIES)
             painter.setFont(font)
             painter.drawText(rect, Qt.AlignCenter, self._symbol)
 

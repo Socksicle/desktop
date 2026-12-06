@@ -50,7 +50,9 @@ class CardActiveServer(QFrame):
             self.apply_theme(theme)
 
     def _setup_ui(self):
+        from ui.theme_qss import set_role
         self.setObjectName("cardActiveServer")
+        set_role(self, "active-server-card")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(12)
@@ -63,8 +65,7 @@ class CardActiveServer(QFrame):
         self.flag_label.setAlignment(Qt.AlignCenter)
         # Optical centering: color-emoji glyphs render ~1px low in this
         # frame (measured); compensate with padding.
-        self.flag_label.setStyleSheet(
-            "font-size: 20px; background: transparent; padding-bottom: 2px;")
+        set_role(self.flag_label, "active-server-flag")
         flag_layout.addWidget(self.flag_label)
         layout.addWidget(self.flag_frame)
 
@@ -74,15 +75,15 @@ class CardActiveServer(QFrame):
         text_layout.setSpacing(2)
 
         self.label_target = ElidedLabel(tr("card.selected"))
-        self.label_target.setStyleSheet("font-size: 10px; font-weight: bold; letter-spacing: 0.8px;")
+        set_role(self.label_target, "active-server-kicker")
         text_layout.addWidget(self.label_target)
 
         self.server_name_label = ElidedLabel(tr("card.no_server"))
-        self.server_name_label.setStyleSheet("font-size: 14.5px; font-weight: bold;")
+        set_role(self.server_name_label, "active-server-name")
         text_layout.addWidget(self.server_name_label)
 
         self.server_host_label = ElidedLabel(tr("card.tap_select"))
-        self.server_host_label.setStyleSheet("font-size: 11px;")
+        set_role(self.server_host_label, "active-server-host")
         text_layout.addWidget(self.server_host_label)
 
         layout.addLayout(text_layout, 1)
@@ -96,16 +97,13 @@ class CardActiveServer(QFrame):
         badges_layout.addWidget(self.ping_bars)
 
         self.ping_label = QLabel("-")
-        muted = getattr(self.theme, "on_surface_variant", "#CAC4D0")
-        self.ping_label.setStyleSheet(
-            f"font-size: 12px; font-weight: bold; color: {muted}; background: transparent;")
+        set_role(self.ping_label, "ping-idle")
         badges_layout.addWidget(self.ping_label)
         self._update_ping_visibility()
 
         self.proto_badge = QLabel("-")
         self.proto_badge.setAlignment(Qt.AlignCenter)
-        self.proto_badge.setStyleSheet(
-            "font-size: 10px; font-weight: bold; padding: 2px 7px; border-radius: 8px;")
+        set_role(self.proto_badge, "active-server-proto")
         badges_layout.addWidget(self.proto_badge)
 
         self.chevron_label = ChevronView(16)
@@ -132,46 +130,14 @@ class CardActiveServer(QFrame):
 
     def apply_theme(self, theme):
         self.theme = theme
-        accent_hex = getattr(theme, "primary", "#D0BCFF")
-        surface_hex = getattr(theme, "surface_container", getattr(theme, "surface", "#1A1624"))
-        surface_high = getattr(theme, "surface_container_high", "#241F32")
-        text_hex = getattr(theme, "on_surface", "#E6E0E9")
         muted_hex = getattr(theme, "outline", "#938F99")
-        dim_hex = getattr(theme, "on_surface_variant", "#CAC4D0")
-
-        self.setStyleSheet(f"""
-            QFrame#cardActiveServer {{
-                background-color: {surface_hex};
-                border-radius: 20px;
-                border: 1px solid rgba(255, 255, 255, 0.125);
-            }}
-            QFrame#cardActiveServer:hover {{
-                background-color: {surface_high};
-                border: 1px solid rgba(255, 255, 255, 0.2);
-            }}
-        """)
-
         self.flag_frame.set_colors(QColor(255, 255, 255, 12), QColor(147, 143, 153, 40))
-
-        self.label_target.setStyleSheet(
-            f"color: {accent_hex}; font-size: 10px; font-weight: bold; letter-spacing: 0.8px; background: transparent;")
-        self.server_name_label.setStyleSheet(
-            f"color: {text_hex}; font-size: 14.5px; font-weight: bold; background: transparent;")
-        self.server_host_label.setStyleSheet(
-            f"color: {muted_hex}; font-size: 11px; background: transparent;")
         self.chevron_label.set_color(muted_hex)
-
-        self.proto_badge.setStyleSheet(f"""
-            background-color: {surface_high};
-            color: {dim_hex};
-            font-size: 10px;
-            font-weight: bold;
-            padding: 3px 7px;
-            border-radius: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.086);
-        """)
-
         self.ping_bars.apply_theme(theme)
+        self.set_latency(self._last_ms)
+
+    def retranslate_ui(self):
+        self.label_target.setText(tr("card.selected"))
         self.set_latency(self._last_ms)
 
     def set_server(self, server: dict | None):
@@ -213,39 +179,32 @@ class CardActiveServer(QFrame):
         self.flag_label.setText(self._last_flag if self._show_flags else "🌐")
 
     def set_latency(self, ms: float | None):
-        theme = self.theme
-        ok_hex = getattr(theme, "primary", "#D0BCFF")
-        warn_hex = getattr(theme, "warning", "#FFC107")
-        poor_hex = getattr(theme, "error", "#F44336")
-        muted_hex = getattr(theme, "on_surface_variant", "#CAC4D0")
+        from ui.theme_qss import set_role
 
         self._last_ms = ms
         self._update_ping_visibility()
 
         if ms is None or ms == 0:
             self.ping_label.setText("-")
-            self.ping_label.setStyleSheet(
-                f"font-size: 12px; font-weight: bold; color: {muted_hex}; background: transparent;")
+            set_role(self.ping_label, "ping-idle", repolish=True)
             self.ping_bars.set_level(0)
             return
 
         if ms < 0:
             self.ping_label.setText(tr("item.unreachable"))
-            self.ping_label.setStyleSheet(
-                f"font-size: 12px; font-weight: bold; color: {poor_hex}; background: transparent;")
+            set_role(self.ping_label, "ping-bad", repolish=True)
             self.ping_bars.set_latency(-1)
             return
 
         self.ping_label.setText(f"{ms:.0f} ms")
         self.ping_bars.set_latency(ms)
         if ms < 150:
-            color = ok_hex
+            role = "ping-good"
         elif ms < 300:
-            color = warn_hex
+            role = "ping-warn"
         else:
-            color = poor_hex
-        self.ping_label.setStyleSheet(
-            f"font-size: 12px; font-weight: bold; color: {color}; background: transparent;")
+            role = "ping-bad"
+        set_role(self.ping_label, role, repolish=True)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

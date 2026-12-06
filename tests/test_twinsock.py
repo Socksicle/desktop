@@ -390,4 +390,4 @@ def test_add_server_dialog_hints_tws3(qapp):
 
     dlg = AddServerDialog(theme=M3Theme(preset_key="lavender"))
     dlg.input_field.setText("tws3://some_token")
-    assert "TwinSock Share" in dlg.hint_label.text()
+    assert "TwinSock" in dlg.hint_label.text()

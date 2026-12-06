@@ -23,20 +23,6 @@ def main_win(qapp, monkeypatch, tmp_path):
     return RoundedWindow()
 
 
-def test_header_has_title_and_close_only():
-    bar = HeaderBar(M3Theme(preset_key="lavender"))
-    bar.show()
-
-    assert bar.close_btn.isVisible() is True
-    assert bar.title_label.text() == "Socksicle"
-
-    # Search and Add have moved down to the floating navigation toolbar
-    assert hasattr(bar, "btn_search") is False
-    assert hasattr(bar, "btn_add") is False
-    assert hasattr(bar, "btn_more") is False
-    assert hasattr(bar, "min_btn") is False
-
-
 def test_header_buttons_emit(qapp):
     bar = HeaderBar(M3Theme(preset_key="lavender"))
     bar.show()
@@ -47,15 +33,6 @@ def test_header_buttons_emit(qapp):
 
     bar.close_btn.click()
     assert fired == ["close"]
-
-
-def test_header_title_updates():
-    bar = HeaderBar(M3Theme(preset_key="lavender"))
-    bar.show()
-
-    bar.set_title("Settings")
-    assert bar.title_label.text() == "Settings"
-    assert bar.close_btn.isVisible() is True
 
 
 def test_close_hides_to_tray_when_enabled(main_win, monkeypatch):

@@ -64,6 +64,10 @@ class ServerFilterBar(QWidget):
         self._color_inactive_text = muted
         self.update()
 
+    def retranslate_ui(self):
+        self.labels = [tr("filter.all"), tr("filter.subs"), tr("filter.local")]
+        self.update()
+
     def filter_mode(self) -> int:
         return self._filter_mode
 
@@ -107,7 +111,8 @@ class ServerFilterBar(QWidget):
         if tw <= 0:
             return
         probe_size = 25
-        probe = QFont("Segoe UI")
+        from utils.font_utils import ui_font
+        probe = ui_font()
         probe.setBold(True)
         probe.setPixelSize(probe_size)
         metrics = QFontMetricsF(probe)
@@ -161,7 +166,8 @@ class ServerFilterBar(QWidget):
         painter.setBrush(QBrush(self._color_indicator))
         painter.drawRoundedRect(QRectF(self._indicator_x, pad_v, tw, ind_h), ind_r, ind_r)
 
-        font = QFont("Segoe UI")
+        from utils.font_utils import ui_font
+        font = ui_font()
         font.setPixelSize(int(round(self._text_size)))
         pad_h = 4.0
         for i, text in enumerate(self.labels):

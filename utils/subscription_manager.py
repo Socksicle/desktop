@@ -41,11 +41,21 @@ class SubscriptionManager(QObject):
         self._lock = threading.Lock()
         self._settings = settings or {}
         self.subscriptions = load_subscriptions()
+        from .icons import resolve_group_icon
+        migrated_icons = False
         for sub in self.subscriptions:
             sub['servers'] = [Server.from_dict(s) for s in sub.get('servers', [])]
             if sub.get('allow_insecure'):
                 for s in sub['servers']:
                     s.insecure = True
+            raw_icon = sub.get('icon_emoji')
+            if isinstance(raw_icon, str) and raw_icon.strip():
+                resolved_icon = resolve_group_icon(raw_icon)
+                if raw_icon != resolved_icon:
+                    sub['icon_emoji'] = resolved_icon
+                    migrated_icons = True
+        if migrated_icons:
+            save_subscriptions(self._serialize_unlocked())
 
         self._auto_timer = QTimer(self)
         self._auto_timer.timeout.connect(self._check_auto_update)
@@ -161,6 +171,10 @@ class SubscriptionManager(QObject):
         links, meta = parse_subscription(sub['url'], self._get_sub_settings())
         if not links:
             err_msg = meta.get('error') or get_last_fetch_error(sub.get('url')) or tr("sub.fetch_failed")
+            with self._lock:
+                sub['last_updated'] = time.time()
+                if persist:
+                    save_subscriptions(self._serialize_unlocked())
             self.updateFailed.emit(sub.get('name', 'Subscription'), sub.get('url', ''), err_msg)
             if emit_signal:
                 self.updated.emit(False, 0)

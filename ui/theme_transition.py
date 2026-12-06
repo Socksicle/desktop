@@ -1,6 +1,8 @@
 from PySide6.QtCore import QEasingCurve, QObject, Property, QPropertyAnimation, Signal
 from PySide6.QtGui import QColor
 
+from utils.hct import _linearize, _delinearize
+
 THEME_LERP_MS = 300
 
 # Stylesheet passes are the expensive part of a theme switch: applying
@@ -15,6 +17,7 @@ THEME_COLOR_KEYS = (
     "on_primary",
     "primary_container",
     "on_primary_container",
+    "inverse_primary",
     "secondary",
     "on_secondary",
     "secondary_container",
@@ -32,8 +35,11 @@ THEME_COLOR_KEYS = (
     "surface_container_high",
     "surface_container_highest",
     "surface_variant",
+    "surface_elevated",
     "on_surface",
     "on_surface_variant",
+    "inverse_surface",
+    "inverse_on_surface",
     "outline",
     "outline_variant",
     "error",
@@ -43,9 +49,13 @@ THEME_COLOR_KEYS = (
     "success",
     "on_success",
     "success_container",
+    "on_success_container",
     "warning",
     "on_warning",
     "warning_container",
+    "on_warning_container",
+    "scrim",
+    "shadow",
 )
 
 
@@ -54,9 +64,18 @@ def lerp_color_hex(a_hex: str, b_hex: str, t: float) -> str:
     ca, cb = QColor(a_hex), QColor(b_hex)
     if not ca.isValid() or not cb.isValid():
         return b_hex
-    r = int(round(ca.red() + (cb.red() - ca.red()) * t))
-    g = int(round(ca.green() + (cb.green() - ca.green()) * t))
-    b = int(round(ca.blue() + (cb.blue() - ca.blue()) * t))
+    # Linear light (gamma-corrected) interpolation prevents muddy/gray midpoints
+    ra_lin = _linearize(ca.red())
+    ga_lin = _linearize(ca.green())
+    ba_lin = _linearize(ca.blue())
+
+    rb_lin = _linearize(cb.red())
+    gb_lin = _linearize(cb.green())
+    bb_lin = _linearize(cb.blue())
+
+    r = _delinearize(ra_lin + (rb_lin - ra_lin) * t)
+    g = _delinearize(ga_lin + (gb_lin - ga_lin) * t)
+    b = _delinearize(ba_lin + (bb_lin - ba_lin) * t)
     return QColor(r, g, b).name()
 
 

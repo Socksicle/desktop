@@ -42,46 +42,58 @@ def importlib_rmtree(path):
 class FreePortTest(unittest.TestCase):
 
     def test_port_availability_and_selection(self):
-        # Free port check
-        port = _free_port()
-        self.assertTrue(pg.port_available("127.0.0.1", port))
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", port))
-            s.listen(1)
-            self.assertFalse(pg.port_available("127.0.0.1", port))
+        busy_ports: set[int] = set()
 
-        # Pick free port
-        p2 = _free_port()
-        self.assertEqual(pg.pick_free_port(p2), p2)
-        busy = _free_port()
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", busy))
-            s.listen(1)
-            a = pg.pick_free_port(busy)
-            b = pg.pick_free_port(busy)
-            self.assertNotEqual(a, busy)
+        class _FakeSocket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, addr):
+                _, port = addr
+                if port in busy_ports:
+                    raise OSError("Address already in use")
+
+        with mock.patch.object(pg.socket, "socket", return_value=_FakeSocket()):
+            # Free port check
+            self.assertTrue(pg.port_available("127.0.0.1", 10800))
+            busy_ports.add(10800)
+            self.assertFalse(pg.port_available("127.0.0.1", 10800))
+            busy_ports.discard(10800)
+
+            # Pick free port
+            self.assertEqual(pg.pick_free_port(10801), 10801)
+            busy_ports.add(10802)
+            a = pg.pick_free_port(10802)
+            b = pg.pick_free_port(10802)
+            self.assertNotEqual(a, 10802)
             self.assertEqual(a, b)
             self.assertTrue(pg.port_available("127.0.0.1", a))
-        self.assertEqual(pg.pick_free_port(busy), busy)
+            busy_ports.discard(10802)
+            self.assertEqual(pg.pick_free_port(10802), 10802)
 
-        # Wait for port available
-        p3 = _free_port()
-        self.assertTrue(pg.wait_for_port_available("127.0.0.1", p3, timeout=0.1))
-        s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s3.bind(("127.0.0.1", p3))
-        s3.listen(1)
-        self.assertFalse(pg.wait_for_port_available("127.0.0.1", p3, timeout=0.05))
+            # Wait for port available
+            self.assertTrue(pg.wait_for_port_available("127.0.0.1", 10803, timeout=0.1))
+            busy_ports.add(10803)
+            self.assertFalse(pg.wait_for_port_available("127.0.0.1", 10803, timeout=0.05))
 
-        import threading
-        def _delayed_close():
-            import time
-            time.sleep(0.02)
-            s3.close()
-        t = threading.Thread(target=_delayed_close)
-        t.start()
-        res = pg.wait_for_port_available("127.0.0.1", p3, timeout=0.5)
-        t.join()
-        self.assertTrue(res)
+            import threading
+
+            def _delayed_release():
+                import time
+                time.sleep(0.02)
+                busy_ports.discard(10803)
+
+            t = threading.Thread(target=_delayed_release)
+            t.start()
+            res = pg.wait_for_port_available("127.0.0.1", 10803, timeout=0.5)
+            t.join()
+            self.assertTrue(res)
 
 
 class MarkerTest(unittest.TestCase):

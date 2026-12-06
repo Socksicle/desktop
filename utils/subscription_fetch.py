@@ -3,6 +3,7 @@ import http.client
 import ipaddress
 import logging
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -68,6 +69,9 @@ def _require_public_url(url):
     if not host:
         raise _BlockedSubscription(tr("sub.empty_host"))
     _require_public_host(host)
+
+
+require_public_url = _require_public_url
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -156,18 +160,52 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def _open_subscription_request(req, timeout=10):
+def _create_ssl_context():
+    """Create TLS context with verified system CA bundle fallback and OpenSSL 3 EOF tolerance."""
+    import os
+    ctx = ssl.create_default_context()
+    # Many subscription panels/proxies close TCP without TLS close_notify (OpenSSL 3.x SSLEOFError).
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except (ImportError, ssl.SSLError, OSError):
+        pass
+    if os.name == "posix":
+        ca_candidates = (
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        )
+        for ca_path in ca_candidates:
+            if os.path.isfile(ca_path):
+                try:
+                    ctx.load_verify_locations(cafile=ca_path)
+                    break
+                except (ssl.SSLError, OSError) as e:
+                    log.debug("Could not load CA bundle %s: %s", ca_path, e)
+    return ctx
+
+
+def open_safe_request(req, timeout=10):
     return urllib.request.build_opener(
-        _SafeRedirectHandler, _PinnedHTTPSHandler).open(req, timeout=timeout)
+        _SafeRedirectHandler,
+        _PinnedHTTPSHandler(context=_create_ssl_context())
+    ).open(req, timeout=timeout)
 
 
-def _read_limited_body(response, timeout=MAX_SUBSCRIPTION_READ_TIMEOUT):
+_open_subscription_request = open_safe_request
+
+
+def read_limited_body(response, max_bytes=MAX_SUBSCRIPTION_BYTES, timeout=MAX_SUBSCRIPTION_READ_TIMEOUT):
     try:
         declared = response.headers.get("Content-Length")
     except AttributeError:
         declared = None
     try:
-        over_limit = declared is not None and int(declared) > MAX_SUBSCRIPTION_BYTES
+        over_limit = declared is not None and int(declared) > max_bytes
     except (ValueError, TypeError):
         over_limit = False
     if over_limit:
@@ -178,10 +216,76 @@ def _read_limited_body(response, timeout=MAX_SUBSCRIPTION_READ_TIMEOUT):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(tr("sub.net_timeout"))
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            sock.settimeout(remaining)
         chunk = response.read(_READ_CHUNK_SIZE)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(tr("sub.net_timeout"))
         if not chunk:
             break
         body += chunk
-        if len(body) > MAX_SUBSCRIPTION_BYTES:
+        if len(body) > max_bytes:
             raise _BlockedSubscription(tr("sub.body_too_big"))
     return bytes(body)
+
+
+_read_limited_body = read_limited_body
+
+
+def _safe_url_host(url: str) -> str:
+    """Hostname for logs; the full URL may carry a secret token."""
+    try:
+        return urlparse(url).hostname or "invalid-url"
+    except ValueError:
+        return "invalid-url"
+
+
+def format_subscription_error(e: Exception) -> str:
+    """Format subscription network/HTTP exception into human-readable error explanation."""
+    if isinstance(e, urllib.error.HTTPError):
+        code = e.code
+        reason = getattr(e, "reason", "") or ""
+        if code in (404, 410):
+            return tr("sub.http_404")
+        if code in (401, 403):
+            return tr("sub.http_denied").format(code=code)
+        if code >= 500:
+            return tr("sub.http_server").format(code=code, reason=reason or "Server Error")
+        return tr("sub.http_generic").format(code=code, reason=reason or "HTTP error")
+
+    if isinstance(e, ssl.SSLError):
+        return tr("sub.net_ssl").format(reason=str(e) or e.__class__.__name__)
+
+    if isinstance(e, urllib.error.URLError):
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, ssl.SSLError):
+            return tr("sub.net_ssl").format(reason=str(reason) or reason.__class__.__name__)
+        if isinstance(reason, TimeoutError) or (reason and "timed out" in str(reason).lower()):
+            return tr("sub.net_timeout")
+        if isinstance(reason, OSError):
+            winerror = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+            if winerror in (10061, 111):
+                return tr("sub.net_refused")
+            if winerror in (10060, 110):
+                return tr("sub.net_timeout")
+            if winerror in (11001, -2, -3) or (reason and ("name resolution" in str(reason).lower() or "getaddrinfo" in str(reason).lower())):
+                return tr("sub.net_dns")
+            return tr("sub.net_error").format(reason=reason)
+        if reason:
+            reason_str = str(reason)
+            if "certificate" in reason_str.lower() or "ssl" in reason_str.lower():
+                return tr("sub.net_ssl").format(reason=reason_str)
+            return tr("sub.net_error").format(reason=reason_str)
+
+    if isinstance(e, TimeoutError):
+        return tr("sub.net_timeout")
+
+    if isinstance(e, http.client.HTTPException):
+        if isinstance(e, http.client.RemoteDisconnected):
+            return tr("sub.net_refused")
+        return tr("sub.net_error").format(reason=str(e) or e.__class__.__name__)
+
+    return str(e)
+

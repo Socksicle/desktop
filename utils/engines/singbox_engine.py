@@ -180,8 +180,8 @@ class SingBoxEngine(ProxyEngine):
         self.tun_mode = False
         self.custom_dns = None
         self.hy2_insecure = False
-        self.block_udp = False
         self.bypass_lan = True
+        self.bypass_torrents = False
         self.tls_fragment = False
         self.mux_enabled = False
         self.mux_protocol = MUX_DEFAULT_PROTOCOL
@@ -197,18 +197,22 @@ class SingBoxEngine(ProxyEngine):
         self._xray_port: int | None = None
 
     def _needs_xray_bridge(self, server) -> bool:
-        return (getattr(server, "transport", "") or "").lower() in ("xhttp", "splithttp")
+        from .common import needs_xray_bridge
+        return needs_xray_bridge(server)
 
     def _start_xray_bridge(self, server) -> bool:
         from .xray_engine import _find_binary as find_xray_binary, _generate_config as generate_xray_config
         xray_bin = find_xray_binary()
         if not xray_bin:
-            log.error("Xray binary not found for xhttp bridge")
+            err = tr("engine.binary_not_found").format(name="Xray")
+            log.error("Xray binary not found for xray-bridge: %s", err)
+            self.statusChanged.emit(err, True)
             return False
 
         self._xray_port = _find_free_port()
+        bridge_dns = None if (self.custom_dns and str(self.custom_dns).strip().startswith("tls://")) else self.custom_dns
         cfg = generate_xray_config(
-            server, self._xray_port, custom_dns=self.custom_dns, block_udp=self.block_udp
+            server, self._xray_port, custom_dns=bridge_dns
         )
 
         fd, path = tempfile.mkstemp(prefix="xray-sb-bridge-", suffix=".json")
@@ -267,6 +271,12 @@ class SingBoxEngine(ProxyEngine):
     def set_available_servers(self, servers: list) -> None:
         with self._lock:
             self.available_servers = list(servers) if servers else []
+
+    def get_clash_api_info(self) -> tuple[int, str] | None:
+        with self._lock:
+            if self._api_port and self._api_secret:
+                return (int(self._api_port), self._api_secret)
+            return None
 
     def can_switch_server(self, server) -> bool:
         with self._lock:
@@ -358,12 +368,8 @@ class SingBoxEngine(ProxyEngine):
             if self.is_connected or self.process is not None:
                 self.disconnect_from_server()
 
-            if self.available_servers and not self._needs_xray_bridge(server):
-                self._api_port = _find_free_port()
-                self._api_secret = secrets.token_hex(16)
-            else:
-                self._api_port = None
-                self._api_secret = None
+            self._api_port = _find_free_port()
+            self._api_secret = secrets.token_hex(16)
 
             if self._needs_xray_bridge(server):
                 if not self._start_xray_bridge(server):
@@ -424,8 +430,8 @@ class SingBoxEngine(ProxyEngine):
             tun_mode=self.tun_mode,
             custom_dns=self.custom_dns,
             hy2_insecure=self.hy2_insecure,
-            block_udp=self.block_udp,
             bypass_lan=self.bypass_lan,
+            bypass_torrents=self.bypass_torrents,
             available_servers=self.available_servers,
             api_port=self._api_port,
             api_secret=self._api_secret,
@@ -435,6 +441,12 @@ class SingBoxEngine(ProxyEngine):
             mux_protocol=self.mux_protocol,
             mux_max_connections=self.mux_max_connections,
             xray_port=self._xray_port,
+            routing_rules=getattr(self, "routing_rules", None),
+            lan_enabled=bool(getattr(self, "lan_enabled", False)),
+            lan_port=getattr(self, "lan_port", 2080),
+            lan_auth_enabled=bool(getattr(self, "lan_auth_enabled", False)),
+            lan_username=getattr(self, "lan_username", ""),
+            lan_password=getattr(self, "lan_password", ""),
         )
 
     def build_args(self, server):

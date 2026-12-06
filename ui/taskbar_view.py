@@ -201,5 +201,16 @@ class TaskbarView(QWidget):
         self.fab.theme = theme
         self.fab.update()
 
+    def retranslate_ui(self):
+        self.tabs = [
+            (tr("nav.main"), "tab_main"),
+            (tr("nav.settings"), "tab_settings"),
+            (tr("nav.about"), "tab_about"),
+        ]
+        self.capsule.search_input.setPlaceholderText(tr("header.search_placeholder"))
+        self.search_btn.setToolTip(tr("header.search_tooltip"))
+        self.fab.setToolTip(tr("header.add_tooltip"))
+        self.capsule.update()
+
 
 __all__ = ["FloatingButton", "FloatingAddButton", "FloatingSearchButton", "TaskbarCapsule", "TaskbarView"]

@@ -64,13 +64,6 @@ def _isolate_app_config_dir(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _mock_init_app_fonts(monkeypatch):
-    """Prevent font file access violations in parallel xdist workers."""
-    import utils.font_utils
-    monkeypatch.setattr(utils.font_utils, "init_app_fonts", lambda: None)
-
-
-@pytest.fixture(autouse=True)
 def _disable_sub_auto_update(monkeypatch):
     """Ensure no unmocked subscription update threads are spawned during tests."""
     from utils.subscription_manager import SubscriptionManager

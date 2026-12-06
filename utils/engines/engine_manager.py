@@ -57,36 +57,17 @@ def get_engine(cls_or_type) -> ProxyEngine:
 def resolve_engine_for_server(server, settings: dict) -> EngineType:
     """Resolve the appropriate EngineType for a given server and settings.
 
-    In 'auto' mode (or when server capabilities strictly dictate), picks:
-      - Protocols exclusive to sing-box (hysteria2, tuic, trojan) -> sing-box
-      - Transports exclusive to Xray (xhttp, splithttp, kcp) -> xray
-      - When TUN mode is enabled -> sing-box (native Wintun/sing-tun) —
-        this wins over any explicit engine preference, because only
-        sing-box provides TUN; xray would silently run without it
-      - Otherwise checks engine binary availability, preferring sing-box.
+    sing-box is always the primary engine (it natively handles routing, TUN,
+    Clash API, and runs transparent xray-bridge when needed).
+    Standalone Xray is returned only as a fallback when sing-box is unavailable,
+    xray is usable, and the server protocol is supported by Xray.
     """
-    engine_key = settings.get("engine", "auto")
-    proto = getattr(getattr(server, "protocol", None), "value", getattr(server, "protocol", ""))
-    proto_val = str(proto).lower().strip() if proto else ""
-    transport = getattr(server, "transport", "tcp") or "tcp"
-    transport_val = str(transport).lower().strip() if transport else ""
-
-    if settings.get("tun_mode", False):
-        return EngineType.SINGBOX
-
-    if proto_val in ("hysteria2", "tuic", "trojan"):
-        return EngineType.SINGBOX
-
-    if transport_val in ("xhttp", "splithttp", "kcp"):
-        return EngineType.XRAY
-
-    if engine_key in ("sing-box", "xray"):
-        return EngineType(engine_key)
-
     if check_engine(EngineType.SINGBOX).usable:
         return EngineType.SINGBOX
 
-    if check_engine(EngineType.XRAY).usable:
+    proto = getattr(getattr(server, "protocol", None), "value", getattr(server, "protocol", ""))
+    proto_val = str(proto).lower().strip() if proto else ""
+    if proto_val not in ("hysteria2", "tuic") and check_engine(EngineType.XRAY).usable:
         return EngineType.XRAY
 
     return EngineType.SINGBOX

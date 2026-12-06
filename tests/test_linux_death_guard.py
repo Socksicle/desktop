@@ -71,6 +71,24 @@ class LinuxDeathGuardTest(unittest.TestCase):
         guard.stop()
         self.assertIsNone(guard.proc)
 
+    def test_guard_cmd_in_compiled_binary_uses_system_python(self):
+        from utils.engines.linux_death_guard import _resolve_guard_cmd
+        with mock.patch("sys.executable", "/usr/bin/socksicle"), \
+             mock.patch("shutil.which", return_value="/usr/bin/python3"):
+            cmd = _resolve_guard_cmd(9999)
+            self.assertEqual(cmd[0], "/usr/bin/python3")
+            self.assertIn("-c", cmd)
+            self.assertEqual(cmd[-1], "9999")
+
+    def test_guard_cmd_fallback_to_sh_when_no_python(self):
+        from utils.engines.linux_death_guard import _resolve_guard_cmd
+        with mock.patch("sys.executable", "/usr/bin/socksicle"), \
+             mock.patch("shutil.which", return_value=None):
+            cmd = _resolve_guard_cmd(8888)
+            self.assertEqual(cmd[0], "/bin/sh")
+            self.assertIn("-c", cmd)
+            self.assertEqual(cmd[-1], "8888")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux")
     def test_live_guard_terminates_target_on_pipe_close(self):
         target = subprocess.Popen(["sleep", "60"])

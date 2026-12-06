@@ -116,6 +116,61 @@ def get_phone_window_size(screen=None) -> tuple[int, int]:
     return default_w, default_h
 
 
+def get_default_window_size(screen=None) -> tuple[int, int]:
+    """Return compact phone-proportioned default size on all screen sizes."""
+    return get_phone_window_size(screen)
+
+
+def save_window_geometry(window, settings: dict) -> None:
+    """Persist normal window position and size into *settings*."""
+    if not isinstance(settings, dict) or is_tiling_wm():
+        return
+    geo = window.normalGeometry() if hasattr(window, "normalGeometry") else window.geometry()
+    if geo.width() < 360 or geo.height() < 500:
+        geo = window.geometry()
+    if geo.width() >= 360 and geo.height() >= 500:
+        settings["window_geometry"] = {
+            "x": int(geo.x()),
+            "y": int(geo.y()),
+            "w": int(geo.width()),
+            "h": int(geo.height()),
+        }
+
+
+def restore_window_geometry(window, settings: dict) -> bool:
+    """Restore saved window geometry if valid and visible on an active screen."""
+    if not isinstance(settings, dict) or is_tiling_wm():
+        return False
+    raw = settings.get("window_geometry")
+    if not isinstance(raw, dict):
+        return False
+    try:
+        x = int(raw["x"])
+        y = int(raw["y"])
+        w = int(raw["w"])
+        h = int(raw["h"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if w < 360 or h < 500:
+        return False
+
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QGuiApplication
+
+    target = QRect(x, y, w, h)
+    screens = QGuiApplication.screens()
+    if screens and not any(s.availableGeometry().intersects(target) for s in screens):
+        return False
+
+    configure_window(window, frameless=True)
+    window.setMinimumSize(360, 500)
+    window.resize(w, h)
+    window.move(x, y)
+    if is_tiling_wm():
+        apply_hyprland_window_rules()
+    return True
+
+
 def apply_hyprland_window_rules() -> None:
     """If running inside Hyprland, configure window rules to prevent compositor decoration artifacts.
 

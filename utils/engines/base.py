@@ -30,6 +30,7 @@ from .linux_death_guard import (
     LinuxDeathGuard,
 )
 from ..i18n import tr
+from ..lan_utils import DEFAULT_LAN_PORT
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
@@ -158,7 +159,13 @@ class ProxyEngine(QObject):
         self._lock = threading.RLock()
         self.process = None
         self.local_port = DEFAULT_LOCAL_PORT
+        self.lan_enabled = False
+        self.lan_port = DEFAULT_LAN_PORT
+        self.lan_auth_enabled = False
+        self.lan_username = ""
+        self.lan_password = ""
         self.is_connected = False
+        self.routing_rules: list = []
         self.current_server = None
         self.last_exit_code = None
         self._config_path: Path | None = None
@@ -272,6 +279,41 @@ class ProxyEngine(QObject):
                 self.statusChanged.emit(msg, True)
                 return False
 
+            lan_holder = None
+            if self.lan_enabled:
+                try:
+                    lan_port = check_local_port(self.lan_port)
+                except (TypeError, ValueError, OverflowError):
+                    lan_port = -1
+                if not 1 <= lan_port <= 65535 or lan_port == port:
+                    try:
+                        holder.close()
+                    except OSError:
+                        pass
+                    msg = tr("engine.bad_port").format(port=self.lan_port)
+                    log.error("%s", msg)
+                    self.statusChanged.emit(msg, True)
+                    return False
+                if not wait_for_port_available("127.0.0.1", lan_port, timeout=2.0):
+                    try:
+                        holder.close()
+                    except OSError:
+                        pass
+                    msg = tr("engine.port_in_use").format(port=lan_port)
+                    log.error("%s", msg)
+                    self.statusChanged.emit(msg, True)
+                    return False
+                lan_holder = _reserve_port("0.0.0.0", lan_port)
+                if lan_holder is None:
+                    try:
+                        holder.close()
+                    except OSError:
+                        pass
+                    msg = tr("engine.port_in_use").format(port=lan_port)
+                    log.error("%s", msg)
+                    self.statusChanged.emit(msg, True)
+                    return False
+
             try:
                 self.current_server = server
                 args = [str(binary), *self.build_args(server)]
@@ -304,6 +346,12 @@ class ProxyEngine(QObject):
                 except OSError:
                     pass
                 holder = None
+                if lan_holder is not None:
+                    try:
+                        lan_holder.close()
+                    except OSError:
+                        pass
+                    lan_holder = None
                 self.process = subprocess.Popen(
                     args,
                     **popen_kwargs,
@@ -316,11 +364,12 @@ class ProxyEngine(QObject):
                 self._bind_error_reported = False
                 log.info("Started %s: %s", self.process_name(), binary)
             except (OSError, ValueError, subprocess.SubprocessError) as e:
-                if holder is not None:
-                    try:
-                        holder.close()
-                    except OSError:
-                        pass
+                for h in (holder, lan_holder):
+                    if h is not None:
+                        try:
+                            h.close()
+                        except OSError:
+                            pass
                 log.error("Failed to start %s: %s", self.process_name(), e)
                 self.statusChanged.emit(
                     tr("engine.start_failed_detail").format(
@@ -422,6 +471,8 @@ class ProxyEngine(QObject):
         api_port = getattr(self, "_api_port", None) or \
             getattr(self, "_clash_port", None)
         candidates = [(tr("engine.port_label"), int(self.local_port))]
+        if getattr(self, "lan_enabled", False) and getattr(self, "lan_port", None):
+            candidates.append((tr("engine.lan_port_label"), int(self.lan_port)))
         if api_port:
             candidates.append(("API port", int(api_port)))
         for label, port in candidates:
@@ -432,6 +483,10 @@ class ProxyEngine(QObject):
                 return hint
         if any(k in low for k in ("fatal", "failed to start", "failed to listen", "failed to bind")):
             return tr("engine.bind_generic").format(name=self.process_name())
+        return None
+
+    def get_clash_api_info(self) -> tuple[int, str] | None:
+        """Return (port, secret) when a Clash API controller is active."""
         return None
 
     def _extra_error_hint(self, line: str) -> str | None:

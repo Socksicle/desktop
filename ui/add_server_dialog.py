@@ -17,9 +17,17 @@ _PROTOCOL_HINTS = {
     "tuic://": "TUIC",
     "hysteria2://": "Hysteria 2",
     "hy2://": "Hysteria 2",
-    "tws3://": "TwinSock Share",
-    "https://": "Subscription URL",
-    "http://": "Subscription URL",
+    "socks5://": "SOCKS5",
+    "socks://": "SOCKS5",
+    "socks4://": "SOCKS4",
+    "socks4a://": "SOCKS4A",
+    "http-proxy://": "HTTP",
+    "https-proxy://": "HTTPS",
+    "ssh://": "SSH",
+    "anytls://": "AnyTLS",
+    "tws3://": "add.type_twinsock",
+    "https://": "add.type_subscription",
+    "http://": "add.type_subscription",
 }
 
 
@@ -208,7 +216,7 @@ class AddServerDialog(QWidget):
         detected = None
         for prefix, label in _PROTOCOL_HINTS.items():
             if text.startswith(prefix):
-                detected = label
+                detected = tr(label) if label.startswith("add.") else label
                 break
         if detected:
             self.hint_label.setText(tr("add.detected").format(detected=detected))
@@ -243,7 +251,7 @@ class AddServerDialog(QWidget):
             if self._target_parent:
                 try:
                     self._target_parent.removeEventFilter(self)
-                except Exception:
+                except (RuntimeError, AttributeError):
                     pass
             self.hide()
             if self._loop and self._loop.isRunning():

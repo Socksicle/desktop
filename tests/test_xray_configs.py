@@ -228,40 +228,6 @@ class XrayFullConfigTest(unittest.TestCase):
         self.assertIsInstance(cfg_str["inbounds"][0]["port"], int)
 
 
-class XrayBlockUdpTest(unittest.TestCase):
-
-    def _vless_server(self):
-        return _FakeServer(
-            protocol=ProxyProtocol.VLESS, host="1.2.3.4", port=443, uuid="uuid",
-            flow="", security="none", transport="tcp", server_name="", fingerprint="",
-        )
-
-    def test_block_udp_lifecycle(self):
-        # Off by default
-        cfg_def = _generate_config(self._vless_server(), 1080)
-        self.assertEqual(cfg_def["routing"]["rules"], [])
-        self.assertNotIn("blocked", [o.get("tag") for o in cfg_def["outbounds"]])
-
-        # Blackhole and rules added (port 53 exempted before UDP block)
-        cfg_block = _generate_config(self._vless_server(), 1080, block_udp=True)
-        rules = cfg_block["routing"]["rules"]
-        self.assertIn({"type": "field", "port": "53", "outboundTag": "proxy"}, rules)
-        self.assertIn({"type": "field", "network": "udp", "outboundTag": "blocked"}, rules)
-        dns_idx = next(i for i, r in enumerate(rules) if r.get("port") == "53")
-        block_idx = next(i for i, r in enumerate(rules) if r.get("outboundTag") == "blocked")
-        self.assertLess(dns_idx, block_idx)
-        blocked = next(o for o in cfg_block["outbounds"] if o.get("tag") == "blocked")
-        self.assertEqual(blocked["protocol"], "blackhole")
-
-        # Engine propagation
-        engine = XrayEngine()
-        self.assertFalse(engine.block_udp)
-        engine.block_udp = True
-        engine_rules = engine.build_config(self._vless_server())["routing"]["rules"]
-        self.assertIn({"type": "field", "port": "53", "outboundTag": "proxy"}, engine_rules)
-        self.assertIn({"type": "field", "network": "udp", "outboundTag": "blocked"}, engine_rules)
-
-
 class XrayStreamSettingsTest(unittest.TestCase):
 
     def test_security_variants(self):

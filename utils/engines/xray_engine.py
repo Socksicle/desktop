@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..server_model import ProxyProtocol
 from ..i18n import tr
-from .base import ProxyEngine, EngineType
+from .base import ProxyEngine, EngineType, CheckResult
 from . import common
 
 log = logging.getLogger("engine.xray")
@@ -46,6 +46,11 @@ def _check_usable(path) -> "CheckResult":
 def _build_xray_stream_settings(server) -> dict:
     """Build streamSettings for VLESS/VMess outbounds."""
     transport = (getattr(server, 'transport', 'tcp') or 'tcp').lower()
+    if transport == "splithttp":
+        transport = "xhttp"
+    elif transport == "mkcp":
+        transport = "kcp"
+
     if transport in ('http', 'h2', 'h3', 'quic'):
         raise ValueError(
             f"Xray 26+ does not support '{transport}' transport (removed in Xray 26; use XHTTP instead)"
@@ -156,6 +161,10 @@ def _build_xray_stream_settings(server) -> dict:
 def _build_xray_vless_outbound(server) -> dict:
     """Generate outbound dict for a VLESS server."""
     transport = (getattr(server, 'transport', 'tcp') or 'tcp').lower()
+    if transport == "splithttp":
+        transport = "xhttp"
+    elif transport == "mkcp":
+        transport = "kcp"
     security = (getattr(server, 'security', 'none') or 'none').lower()
     flow = getattr(server, 'flow', '') or ''
     user = {
@@ -234,20 +243,71 @@ def _build_xray_trojan_outbound(server) -> dict:
     }
 
 
+def _build_xray_proxy_server_entry(server) -> dict:
+    entry: dict = {
+        "address": server.host,
+        "port": int(server.port),
+    }
+    user = getattr(server, "username", "") or ""
+    pwd = getattr(server, "password", "") or ""
+    if user or pwd:
+        entry["users"] = [{"user": user, "pass": pwd}]
+    return entry
+
+
+def _build_xray_socks_outbound(server) -> dict:
+    """Generate outbound dict for a SOCKS proxy server."""
+    return {
+        "tag": "proxy",
+        "protocol": "socks",
+        "settings": {"servers": [_build_xray_proxy_server_entry(server)]},
+        "streamSettings": {"network": "tcp"},
+    }
+
+
+def _build_xray_http_outbound(server) -> dict:
+    """Generate outbound dict for an HTTP/HTTPS proxy server."""
+    outbound: dict = {
+        "tag": "proxy",
+        "protocol": "http",
+        "settings": {"servers": [_build_xray_proxy_server_entry(server)]},
+    }
+    if (getattr(server, "security", "none") or "none").lower() == "tls":
+        tls_settings: dict = {}
+        sni = getattr(server, "server_name", "") or server.host
+        if sni:
+            tls_settings["serverName"] = sni
+        if getattr(server, "insecure", False):
+            tls_settings["allowInsecure"] = True
+        outbound["streamSettings"] = {
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": tls_settings,
+        }
+    else:
+        outbound["streamSettings"] = {"network": "tcp"}
+    return outbound
+
+
 _XRAY_OUTBOUND_BUILDERS = {
     ProxyProtocol.SHADOWSOCKS: _build_xray_ss_outbound,
     ProxyProtocol.VLESS: _build_xray_vless_outbound,
     ProxyProtocol.VMESS: _build_xray_vmess_outbound,
     ProxyProtocol.TROJAN: _build_xray_trojan_outbound,
+    ProxyProtocol.SOCKS: _build_xray_socks_outbound,
+    ProxyProtocol.HTTP: _build_xray_http_outbound,
 }
 
 
-def _generate_config(server, local_port, custom_dns=None, block_udp: bool = False) -> dict:
-    """Generate xray JSON config for a single proxy server.
-
-    ``block_udp`` drops internet UDP traffic via a blackhole outbound
-    (applies on reconnect).
-    """
+def _generate_config(server, local_port, custom_dns=None,
+                     routing_rules: list | None = None,
+                     bypass_torrents: bool = False,
+                     lan_enabled: bool = False,
+                     lan_port: int = 2080,
+                     lan_auth_enabled: bool = False,
+                     lan_username: str = "",
+                     lan_password: str = "") -> dict:
+    """Generate xray JSON config for a single proxy server."""
     protocol = getattr(server, 'protocol', ProxyProtocol.SHADOWSOCKS)
     builder = _XRAY_OUTBOUND_BUILDERS.get(protocol)
     if builder is None:
@@ -263,7 +323,10 @@ def _generate_config(server, local_port, custom_dns=None, block_udp: bool = Fals
                 "port": int(local_port),
                 "protocol": "socks",
                 "settings": {"udp": True, "auth": "noauth"},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls"]}
+                "sniffing": {
+                    "enabled": True,
+                    "destOverride": ["http", "tls", "bittorrent"] if bypass_torrents else ["http", "tls"],
+                }
             }
         ],
         "outbounds": [
@@ -272,18 +335,37 @@ def _generate_config(server, local_port, custom_dns=None, block_udp: bool = Fals
                 "tag": "direct",
                 "protocol": "freedom"
             },
-            *([{"tag": "blocked", "protocol": "blackhole"}] if block_udp else []),
         ],
         "routing": {
             "domainStrategy": "IPIfNonMatch",
-            "rules": [
-                *([
-                    {"type": "field", "port": "53", "outboundTag": "proxy"},
-                    {"type": "field", "network": "udp", "outboundTag": "blocked"},
-                ] if block_udp else []),
-            ],
+            "rules": [],
         }
     }
+    if lan_enabled:
+        from .base import check_local_port
+        checked_lan_port = check_local_port(lan_port)
+        if checked_lan_port == int(local_port):
+            raise ValueError("LAN port must differ from local port")
+        lan_socks_settings: dict = {"udp": True}
+        if lan_auth_enabled:
+            if not lan_username or not lan_password:
+                raise ValueError("LAN authentication requires both username and password")
+            lan_socks_settings["auth"] = "password"
+            lan_socks_settings["accounts"] = [{"user": lan_username, "pass": lan_password}]
+        else:
+            lan_socks_settings["auth"] = "noauth"
+        cfg["inbounds"].append({
+            "tag": "socks-lan-in",
+            "listen": "0.0.0.0",
+            "port": checked_lan_port,
+            "protocol": "socks",
+            "settings": lan_socks_settings,
+            "sniffing": {
+                "enabled": True,
+                "destOverride": ["http", "tls", "bittorrent"] if bypass_torrents else ["http", "tls"],
+            },
+        })
+
     if custom_dns and custom_dns.strip() and custom_dns.strip().lower() != "default":
         target = custom_dns.strip()
         if target.startswith("https://"):
@@ -300,6 +382,22 @@ def _generate_config(server, local_port, custom_dns=None, block_udp: bool = Fals
         cfg["dns"] = {
             "servers": [dns_server, "localhost"]
         }
+
+    if bypass_torrents:
+        cfg["routing"]["rules"].append({
+            "type": "field",
+            "protocol": ["bittorrent"],
+            "outboundTag": "direct",
+        })
+
+    if routing_rules:
+        from utils.routing_rules import build_xray_rules
+        extra_rules = build_xray_rules(routing_rules)
+        cfg["routing"]["rules"].extend(extra_rules)
+        if any(r.get("outboundTag") == "blocked" for r in extra_rules):
+            if not any(o.get("tag") == "blocked" for o in cfg["outbounds"]):
+                cfg["outbounds"].append({"tag": "blocked", "protocol": "blackhole"})
+
     return cfg
 
 
@@ -309,7 +407,7 @@ class XrayEngine(ProxyEngine):
     def __init__(self):
         super().__init__()
         self.custom_dns = None
-        self.block_udp = False
+        self.bypass_torrents = False
 
     def find_binary(self):
         return _find_binary()
@@ -319,7 +417,13 @@ class XrayEngine(ProxyEngine):
 
     def build_config(self, server):
         return _generate_config(server, self.local_port, custom_dns=self.custom_dns,
-                                block_udp=self.block_udp)
+                                routing_rules=getattr(self, "routing_rules", None),
+                                bypass_torrents=self.bypass_torrents,
+                                lan_enabled=bool(getattr(self, "lan_enabled", False)),
+                                lan_port=getattr(self, "lan_port", 2080),
+                                lan_auth_enabled=bool(getattr(self, "lan_auth_enabled", False)),
+                                lan_username=getattr(self, "lan_username", ""),
+                                lan_password=getattr(self, "lan_password", ""))
 
     def build_args(self, server):
         return super().build_args(server, ["run", "-c"], "xray-")

@@ -4,18 +4,18 @@ import time
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QDialog,
-    QApplication, QStackedWidget,
+    QApplication, QStackedWidget, QLineEdit, QTextEdit, QPlainTextEdit,
 )
 from .message_box import MessageBox
 from PySide6.QtCore import (
-    Qt, QTimer, Slot, QRunnable, QThreadPool,
+    Qt, QTimer, Slot, Signal, QRunnable, QThreadPool,
 )
 from PySide6.QtGui import QKeySequence, QShortcut, QRegion, QPainterPath, QColor
 from urllib.parse import urlparse
 
 from .header_bar import HeaderBar
 from .tray_manager import TrayManager
-from .notification import NotificationManager
+from .notification import NotificationManager, NotificationType
 from .add_server_dialog import AddServerDialog
 from .connection_log_dialog import ConnectionLogDialog
 from .taskbar_view import TaskbarView
@@ -30,6 +30,7 @@ from utils.connection_manager import ConnectionManager
 from utils.i18n import set_language, tr, trn
 from utils.server_manager import ServerManager
 from utils.server_model import server_identity
+from utils.server_filter import sort_servers
 from utils.subscription_manager import SubscriptionManager
 from utils.subscription_store import get_last_fetch_error
 from utils.ping import DEFAULT_PING_METHOD, DEFAULT_PING_TIMEOUT, DEFAULT_PING_CONCURRENCY
@@ -38,7 +39,10 @@ from utils.platform_utils import get_app_dir
 from utils.window_utils import (
     configure_main_window,
     cursor_for_edge,
+    get_default_window_size,
     get_resize_edge,
+    restore_window_geometry,
+    save_window_geometry,
     start_window_move,
     start_window_resize,
 )
@@ -69,10 +73,34 @@ class _ToggleJob(QRunnable):
             log.exception("Toggle job failed")
 
 
+class _ShutdownJob(QRunnable):
+    """Disconnect active tunnel and clean up killswitch off the GUI thread."""
+
+    def __init__(self, window):
+        super().__init__()
+        self._window = window
+
+    def run(self):
+        try:
+            self._window.connection_manager.disconnect()
+        except Exception as e:
+            log.debug("Connection disconnect error on quit: %s", e)
+        try:
+            from utils.killswitch import KillSwitchManager
+            KillSwitchManager.get_instance().cleanup()
+        except (ImportError, AttributeError, OSError, RuntimeError) as e:
+            log.debug("Kill switch cleanup skipped on quit: %s", e)
+        self._window._shutdownFinished.emit()
+
+
 class RoundedWindow(QWidget):
+
+    _shutdownFinished = Signal()
 
     def __init__(self):
         super().__init__()
+        self._quitting = False
+        self._shutdownFinished.connect(self._on_shutdown_finished, Qt.QueuedConnection)
         self.server_manager = ServerManager()
         self.manual_servers = self.server_manager.manual_servers
         self.settings = self.server_manager.settings
@@ -86,16 +114,25 @@ class RoundedWindow(QWidget):
         self._selected_server_key = self.settings.get("selected_server_key", None)
 
         self.setWindowTitle("Socksicle")
-        configure_main_window(self, 440, 800)
+        if not restore_window_geometry(self, self.settings):
+            def_w, def_h = get_default_window_size()
+            configure_main_window(self, def_w, def_h)
+
+        self._geometry_save_timer = QTimer(self)
+        self._geometry_save_timer.setSingleShot(True)
+        self._geometry_save_timer.setInterval(400)
+        self._geometry_save_timer.timeout.connect(self._persist_window_geometry)
 
         icon_file = get_app_dir() / "icon.svg"
         self.icon_path = str(icon_file) if icon_file.exists() else "icon.svg"
 
         self.tray_manager = TrayManager(self.theme, self.icon_path)
+        self._update_app_icon()
         self.notification_manager = NotificationManager(self.tray_manager, self.settings)
         self.tray_manager.showHideRequested.connect(self._toggle_visibility)
         self.tray_manager.quitRequested.connect(self.quit_app)
         self.tray_manager.connectRequested.connect(self._on_connect_from_tray)
+        self.tray_manager.connectToggleRequested.connect(lambda: self.toggle_connection(True))
         self.tray_manager.disconnectRequested.connect(self._on_disconnect_from_tray)
         self.tray_manager.tunModeRequested.connect(self._on_tun_toggled)
         self.tray_manager.set_tun_mode(self.settings.get("tun_mode", False))
@@ -107,8 +144,10 @@ class RoundedWindow(QWidget):
         self.connection_manager = ConnectionManager(self.settings)
         self.connection_manager.apply_settings(self.settings)
 
-        if self.settings.get("auto_update_subs", True):
+        if self.settings.get("update_subs_on_startup", True):
             QTimer.singleShot(3000, self.subscription_manager.update_all)
+        if self.settings.get("ping_on_startup", False):
+            QTimer.singleShot(1500, self._ping_all_on_startup)
 
         self.connection_manager.statusChanged.connect(self.on_status_changed)
         self.connection_manager.connectionStateChanged.connect(self.on_connection_state_changed)
@@ -145,8 +184,15 @@ class RoundedWindow(QWidget):
 
         self.header_bar = HeaderBar(self.theme, self.container)
         self.header_bar.closeRequested.connect(self.close)
-        shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
-        shortcut.activated.connect(self._toggle_search_bar)
+        # Power-user shortcuts
+        self._shortcut_search = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._shortcut_search.activated.connect(self._toggle_search_bar)
+        self._shortcut_toggle = QShortcut(QKeySequence("Ctrl+X"), self)
+        self._shortcut_toggle.activated.connect(self._on_toggle_connection_shortcut)
+        self._shortcut_import = QShortcut(QKeySequence("Ctrl+V"), self)
+        self._shortcut_import.activated.connect(self._on_auto_import_shortcut)
+        self._shortcut_refresh = QShortcut(QKeySequence("Ctrl+R"), self)
+        self._shortcut_refresh.activated.connect(self._on_refresh_subscription_shortcut)
         self.inner_layout.addWidget(self.header_bar)
 
         self.screen_stack = QStackedWidget()
@@ -157,6 +203,7 @@ class RoundedWindow(QWidget):
             ping_display_mode=self.settings.get("ping_display", 0),
         )
         self.screen_main.connectClicked.connect(self.on_vpn_switch_clicked)
+        self.connection_manager.trafficUpdated.connect(self.screen_main.update_traffic_speed)
         self.screen_main.filterChanged.connect(self._on_filter_changed)
         self.header_bar.tunToggled.connect(self._on_tun_toggled)
         self.header_bar.set_tun_mode(self.settings.get("tun_mode", False), animate=False)
@@ -166,6 +213,7 @@ class RoundedWindow(QWidget):
             self.settings.get("show_ip_card", False),
         )
         self.screen_main.set_show_flags(self.settings.get("show_flags", False))
+        self.screen_main.set_show_traffic_speed(self.settings.get("show_traffic_speed", True))
 
         self.server_panel = self.screen_main.server_panel
         self.server_panel.serverSelected.connect(self._on_server_selected)
@@ -187,16 +235,18 @@ class RoundedWindow(QWidget):
         self.screen_stack.addWidget(self.screen_settings)
 
         self.screen_about = ScreenAbout(self.theme, settings=self.settings)
+        self.screen_about.showLogsRequested.connect(self.show_log_dialog)
         self.screen_stack.addWidget(self.screen_about)
 
         self.inner_layout.addWidget(self.screen_stack, 1)
 
         self.bottom_fade = BottomFadeOverlay(self.theme, self.container)
 
+        from ui.theme_qss import set_role
         self.taskbar_container = QWidget(self.container)
         self.taskbar_container.setObjectName("taskbarContainer")
         self.taskbar_container.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.taskbar_container.setStyleSheet("background: transparent; border: none;")
+        set_role(self.taskbar_container, "transparent-box")
         tc_layout = QHBoxLayout(self.taskbar_container)
         tc_layout.setContentsMargins(0, 0, 0, 0)
         tc_layout.setAlignment(Qt.AlignCenter)
@@ -231,6 +281,17 @@ class RoundedWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._layout_overlays()
+        if hasattr(self, "_geometry_save_timer"):
+            self._geometry_save_timer.start()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "_geometry_save_timer"):
+            self._geometry_save_timer.start()
+
+    def _persist_window_geometry(self):
+        save_window_geometry(self, self.settings)
+        self.server_manager.save_settings()
 
     def _apply_container_mask(self):
         """Ensure clean anti-aliased corners without 1-bit raster mask artifacts."""
@@ -238,7 +299,68 @@ class RoundedWindow(QWidget):
         self.container.clearMask()
 
     def _toggle_search_bar(self):
+        if self.taskbar.is_search_open():
+            focused = QApplication.focusWidget() or self.focusWidget()
+            if focused is not self.taskbar.capsule.search_input:
+                self.taskbar.capsule.search_input.setFocus()
+                self.taskbar.capsule.search_input.selectAll()
+                return
         self.taskbar.toggle_search()
+
+    def _on_toggle_connection_shortcut(self):
+        focused = QApplication.focusWidget() or self.focusWidget()
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focused.isReadOnly():
+            focused.cut()
+            return
+        self.toggle_connection()
+
+    def _on_auto_import_shortcut(self):
+        focused = QApplication.focusWidget() or self.focusWidget()
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focused.isReadOnly():
+            focused.paste()
+            return
+        if self.screen_stack.currentIndex() != 0:
+            self.taskbar.select_tab(0)
+        self.auto_import_from_clipboard()
+
+    def _on_refresh_subscription_shortcut(self):
+        focused = QApplication.focusWidget() or self.focusWidget()
+        if isinstance(focused, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        self.refresh_active_subscription()
+
+    def refresh_active_subscription(self):
+        if self._refreshing_key is not None:
+            return
+        subs = self.subscription_manager.subscriptions
+        if not subs:
+            self.notification_manager.notify(
+                NotificationType.SUB_ERROR,
+                tr("dlg.info"),
+                tr("sub.no_subscriptions"),
+            )
+            return
+
+        target_sub = None
+        curr_srv = self.connection_manager.current_server
+        if curr_srv:
+            target_key = getattr(curr_srv, "key", None)
+            for s in subs:
+                if any(getattr(srv, "key", None) == target_key for srv in s.get("servers", [])):
+                    target_sub = s.get("name")
+                    break
+
+        if not target_sub and self._selected_server_key:
+            for s in subs:
+                if any(server_identity(srv) == self._selected_server_key for srv in s.get("servers", [])):
+                    target_sub = s.get("name")
+                    break
+
+        if not target_sub:
+            target_sub = subs[0].get("name")
+
+        if target_sub:
+            self._refresh_subscription(target_sub)
 
     def _on_search_text(self, text: str):
         self.server_panel.set_query(text or "")
@@ -276,6 +398,9 @@ class RoundedWindow(QWidget):
             spec=self.settings.get("theme_spec", "2021"),
         )
         end = theme_tokens(probe)
+        self._target_preset_key = probe.preset_key
+        self._target_is_amoled = probe.is_amoled
+        self._target_spec = probe.spec
         self.theme.preset_key = probe.preset_key
         self.theme.is_amoled = probe.is_amoled
         self.theme.spec = probe.spec
@@ -305,9 +430,8 @@ class RoundedWindow(QWidget):
         Avoids full QWidget tree repolishing (app.setStyleSheet) and expensive
         multi-screen CSS recalculations during animation ticks.
         """
-        self.container.setStyleSheet(
-            f"QFrame#rootContainer {{ background-color: {self.theme.surface}; border-radius: 32px; border: none; outline: none; }}"
-        )
+        from ui.theme_qss import build_app_stylesheet
+        self.container.setStyleSheet(build_app_stylesheet(self.theme))
         if hasattr(self, "header_bar") and self.header_bar:
             if hasattr(self.header_bar, "apply_theme_fast"):
                 self.header_bar.apply_theme_fast(self.theme)
@@ -327,6 +451,10 @@ class RoundedWindow(QWidget):
 
     @Slot()
     def _on_theme_transition_finished(self):
+        if hasattr(self, "_target_preset_key"):
+            self.theme.preset_key = self._target_preset_key
+            self.theme.is_amoled = getattr(self, "_target_is_amoled", False)
+            self.theme.spec = getattr(self, "_target_spec", "2021")
         if self._theme_target_tokens:
             apply_theme_tokens(self.theme, self._theme_target_tokens)
             self._theme_target_tokens = {}
@@ -350,6 +478,12 @@ class RoundedWindow(QWidget):
             )
         elif key == "show_flags":
             self.screen_main.set_show_flags(bool(val))
+        elif key == "show_traffic_speed":
+            self.screen_main.set_show_traffic_speed(bool(val))
+        elif key == "language":
+            self.retranslate_ui()
+        elif key == "server_sort":
+            self._refresh_server_list()
         elif key == "engine":
             if not self.settings.get("tun_mode", False):
                 self.connection_manager.switch_engine(get_current_engine(self.settings))
@@ -407,13 +541,23 @@ class RoundedWindow(QWidget):
         if self.connection_manager.is_connected:
             # The card stores the raw flag and applies show_flags itself, so
             # toggling the setting restores it without waiting for new geo.
+            location = f"{info.get('city', '')}, {info.get('country', '')}".strip(" ,")
             self.screen_main.card_telemetry.set_geo_info(
                 info.get("ip", "-"),
-                f"{info.get('city', '')}, {info.get('country', '')}".strip(" ,"),
+                location,
                 info.get("flag", "🌐")
             )
             flag = info.get("flag", "🌐") if self.settings.get("show_flags", False) else ""
-            self.notification_manager.notify_connected(info.get("ip", ""), flag)
+            curr = self.connection_manager.current_server
+            srv_name = getattr(curr, "name", "") if curr else ""
+            mode = "TUN" if self.settings.get("tun_mode", False) else tr("tray.mode_proxy")
+            self.notification_manager.notify_connected(
+                info.get("ip", ""),
+                flag=flag,
+                server_name=srv_name,
+                location=location,
+                mode=mode,
+            )
 
     @Slot(str)
     def on_geo_error(self, reason):
@@ -510,9 +654,10 @@ class RoundedWindow(QWidget):
                 curr = self.connection_manager.current_server
                 if curr and curr.key == selected.key:
                     return
-                selected_is_xhttp = (getattr(selected, "transport", "") or "").lower() in ("xhttp", "splithttp")
-                curr_is_xhttp = (getattr(curr, "transport", "") or "").lower() in ("xhttp", "splithttp") if curr else False
-                if selected_is_xhttp or curr_is_xhttp:
+                from utils.engines.common import needs_xray_bridge
+                selected_needs_bridge = needs_xray_bridge(selected)
+                curr_needs_bridge = needs_xray_bridge(curr) if curr else False
+                if selected_needs_bridge or curr_needs_bridge:
                     if curr:
                         curr_target = server_identity(curr)
                         curr_idx = next((i for i, s in enumerate(servers) if server_identity(s) == curr_target), -1)
@@ -552,30 +697,20 @@ class RoundedWindow(QWidget):
             if not self._ensure_backend():
                 return
             tun_mode = bool(self.settings.get("tun_mode", False))
-            kill_switch = bool(self.settings.get("killswitch", False))
-            if tun_mode or kill_switch:
+            if tun_mode:
                 from utils.platform_utils import (
                     is_admin, elevate_restart, is_windows, is_linux,
                     grant_tun_capabilities
                 )
-                if is_windows() and tun_mode and kill_switch:
-                    MessageBox.warning(
-                        self, tr("dlg.ks_tun_title"), tr("dlg.ks_tun_text"))
-                    return
                 if is_windows() and not is_admin():
-                    text = tr("dlg.admin_text") if tun_mode else tr("dlg.admin_ks_text")
                     reply = MessageBox.question(
-                        self, tr("dlg.admin_title"), text,
+                        self, tr("dlg.admin_title"), tr("dlg.admin_text"),
                         MessageBox.Yes | MessageBox.No,
                         MessageBox.Yes)
                     if reply == MessageBox.Yes:
                         elevate_restart()
                     return
-                if kill_switch and is_linux() and not is_admin():
-                    MessageBox.warning(
-                        self, tr("dlg.admin_title"), tr("dlg.admin_ks_linux_text"))
-                    return
-                if tun_mode and is_linux():
+                if is_linux():
                     # grant_tun_capabilities is a silent no-op when privileges
                     # are already in place; prompts once through Polkit otherwise.
                     engine = self.connection_manager.engine
@@ -604,9 +739,10 @@ class RoundedWindow(QWidget):
                 if self.connection_manager.is_connected or self.connection_manager.is_connecting:
                     curr = self.connection_manager.current_server
                     if curr and curr.key != server.key:
-                        selected_is_xhttp = (getattr(server, "transport", "") or "").lower() in ("xhttp", "splithttp")
-                        curr_is_xhttp = (getattr(curr, "transport", "") or "").lower() in ("xhttp", "splithttp") if curr else False
-                        if selected_is_xhttp or curr_is_xhttp:
+                        from utils.engines.common import needs_xray_bridge
+                        selected_needs_bridge = needs_xray_bridge(server)
+                        curr_needs_bridge = needs_xray_bridge(curr) if curr else False
+                        if selected_needs_bridge or curr_needs_bridge:
                             curr_target = server_identity(curr)
                             curr_idx = next((i for i, s in enumerate(servers) if server_identity(s) == curr_target), -1)
                             if curr_idx >= 0:
@@ -647,17 +783,18 @@ class RoundedWindow(QWidget):
         """Return group cards in stable order for the server list."""
         mode = self._filter_mode
         collapsed = self.settings.get("collapsed_groups", []) or []
+        sort_mode = self.settings.get("server_sort", "default")
         groups = []
 
         if mode in (0, 2) and self.manual_servers:
             groups.append({
                 "key": "__manual__",
                 "title": tr("groups.manual"),
-                "icon": "⚡",
+                "icon": "sub_bolt",
                 "subtitle": "",
                 "is_direct": True,
                 "collapsed": "__manual__" in collapsed,
-                "servers": list(self.manual_servers),
+                "servers": sort_servers(self.manual_servers, sort_mode),
             })
 
         if mode in (0, 1):
@@ -668,12 +805,12 @@ class RoundedWindow(QWidget):
                 groups.append({
                     "key": name,
                     "title": name,
-                    "icon": sub.get("icon_emoji", "🌐"),
+                    "icon": sub.get("icon_emoji", "sub_public"),
                     "subtitle": self._group_subtitle(sub),
                     "is_direct": False,
                     "is_pinned": bool(sub.get("is_pinned", False)),
                     "collapsed": name in collapsed,
-                    "servers": list(sub.get("servers", [])),
+                    "servers": sort_servers(sub.get("servers", []), sort_mode),
                 })
         return groups
 
@@ -756,6 +893,26 @@ class RoundedWindow(QWidget):
         self.server_manager.save_settings()
         self._refresh_server_list()
 
+    def _ping_all_on_startup(self):
+        servers = self._current_servers()
+        if not servers:
+            return
+        method = self.settings.get("ping_method", DEFAULT_PING_METHOD)
+        try:
+            timeout = float(self.settings.get("ping_timeout", DEFAULT_PING_TIMEOUT))
+        except (ValueError, TypeError):
+            timeout = DEFAULT_PING_TIMEOUT
+        url = self.settings.get("ping_url") or None
+        try:
+            concurrency = int(self.settings.get("ping_concurrency", DEFAULT_PING_CONCURRENCY))
+        except (ValueError, TypeError):
+            concurrency = DEFAULT_PING_CONCURRENCY
+        self.server_panel.ping_all(
+            method, None,
+            servers=servers,
+            timeout=timeout, url=url,
+            concurrency=concurrency)
+
     def _on_ping_group(self, key: str):
         if key in self._pinging_keys:
             return
@@ -765,7 +922,10 @@ class RoundedWindow(QWidget):
         self._pinging_keys.add(key)
         self._set_card_pinging(key, True)
         method = self.settings.get("ping_method", DEFAULT_PING_METHOD)
-        timeout = float(self.settings.get("ping_timeout", DEFAULT_PING_TIMEOUT))
+        try:
+            timeout = float(self.settings.get("ping_timeout", DEFAULT_PING_TIMEOUT))
+        except (ValueError, TypeError):
+            timeout = DEFAULT_PING_TIMEOUT
         url = self.settings.get("ping_url") or None
         try:
             concurrency = int(self.settings.get("ping_concurrency", DEFAULT_PING_CONCURRENCY))
@@ -781,6 +941,8 @@ class RoundedWindow(QWidget):
     def _on_group_ping_finished(self, key: str):
         self._pinging_keys.discard(key)
         self._set_card_pinging(key, False)
+        if self.settings.get("server_sort", "default") == "ping":
+            self._refresh_server_list()
 
     def _set_group_refresh_enabled(self, enabled: bool):
         for card in self.server_panel._group_cards:
@@ -892,13 +1054,15 @@ class RoundedWindow(QWidget):
 
     @Slot(str, str, str)
     def _on_sub_update_failed(self, sub_name, url, err_msg):
+        is_manual = self._refreshing_key is not None
         self._clear_refresh_state()
         self.notification_manager.notify_sub_error(sub_name, err_msg)
-        MessageBox.warning(
-            self,
-            tr("dlg.sub_failed_title"),
-            tr("dlg.sub_failed_text").format(sub=sub_name, err=err_msg, url=url)
-        )
+        if is_manual:
+            MessageBox.warning(
+                self,
+                tr("dlg.sub_failed_title"),
+                tr("dlg.sub_failed_text").format(sub=sub_name, err=err_msg, url=url)
+            )
 
     @Slot(bool, int)
     def _on_sub_updated(self, success, new_count):
@@ -918,26 +1082,31 @@ class RoundedWindow(QWidget):
         MessageBox.information(
             self, tr("dlg.info"), tr("dlg.delete_sub_info"))
 
-    def show_add_dialog(self):
-        d = AddServerDialog(self, self.theme)
-        if d.exec() != QDialog.Accepted:
-            return
-        raw = d.get_server_key()
+    def auto_import_from_clipboard(self):
+        clipboard = QApplication.clipboard()
+        text = clipboard.text().strip() if clipboard else ""
+        return self.import_from_text(text, is_clipboard=True)
+
+    def import_from_text(self, raw: str, is_clipboard: bool = False) -> bool:
         if not raw:
             MessageBox.warning(
-                self, tr("dlg.empty_link_title"), tr("dlg.empty_link_text"))
-            return
+                self, tr("dlg.empty_link_title"), tr("dlg.empty_link_text"),
+                theme=self.theme,
+            )
+            return False
         link = raw
         metadata = {}
-        if link.startswith(("tws3://", "tws3.")):
+        if isinstance(link, str) and link.startswith(("tws3://", "tws3.")):
             share_key = self.server_manager.get_share_key()
             try:
                 link, metadata = twinsock.decrypt_share_payload(share_key, raw)
             except (twinsock.VaultError, ValueError) as e:
                 MessageBox.warning(
                     self, "TwinSock",
-                    tr("dlg.decrypt_failed").format(e=e))
-                return
+                    tr("dlg.decrypt_failed").format(e=e),
+                    theme=self.theme,
+                )
+                return False
 
         lock_export = metadata.get("lock_export", False)
         expires_at = metadata.get("expires_at")
@@ -956,56 +1125,110 @@ class RoundedWindow(QWidget):
 
         imported_servers_count = 0
         imported_subs_count = 0
+        last_imported_srv = None
         attempted_urls = []
 
         for single_link in links_to_import:
-            if single_link.startswith("http://") or single_link.startswith("https://"):
+            is_http_sub = (
+                (single_link.startswith("http://") or single_link.startswith("https://"))
+                and urlparse(single_link).username is None
+            )
+            if is_http_sub:
                 attempted_urls.append(single_link)
                 name = urlparse(single_link).hostname or urlparse(single_link).netloc or tr("sub.default_name")
-                if self.subscription_manager.add(
-                        name, single_link, lock_export=lock_export,
-                        expires_at=expires_at, use_remote_title=True):
-                    imported_subs_count += 1
+                try:
+                    if self.subscription_manager.add(
+                            name, single_link, lock_export=lock_export,
+                            expires_at=expires_at, use_remote_title=True):
+                        imported_subs_count += 1
+                except Exception as e:
+                    safe_url = f"{urlparse(single_link).scheme}://{urlparse(single_link).hostname or 'subscription'}"
+                    log.error("Failed to add subscription %s: %s", safe_url, e)
             else:
-                srv = self.server_manager.add_from_link(
-                    single_link,
-                    lock_export=lock_export,
-                    expires_at=expires_at
-                )
-                if srv:
-                    imported_servers_count += 1
+                try:
+                    srv = self.server_manager.add_from_link(
+                        single_link,
+                        lock_export=lock_export,
+                        expires_at=expires_at
+                    )
+                    if srv:
+                        last_imported_srv = srv
+                        imported_servers_count += 1
+                except Exception as e:
+                    scheme = single_link.split("://", 1)[0] if "://" in single_link else "server"
+                    log.error("Failed to add %s link: %s", scheme, e)
 
         if imported_subs_count > 0 or imported_servers_count > 0:
+            if last_imported_srv:
+                self._save_selected_server_key(server_identity(last_imported_srv))
             self._refresh_server_list()
+            if is_clipboard:
+                if imported_servers_count > 0 and imported_subs_count > 0:
+                    msg = f"{trn('tray.nodes_added', imported_servers_count).format(n=imported_servers_count)} {tr('tray.sub_updated')}"
+                elif imported_servers_count > 0:
+                    msg = trn("tray.nodes_added", imported_servers_count).format(n=imported_servers_count)
+                else:
+                    msg = tr("tray.sub_updated")
+                self.notification_manager.notify(
+                    NotificationType.SUB_UPDATED,
+                    tr("dlg.success"),
+                    msg,
+                )
 
         if imported_servers_count == 0 and imported_subs_count == 0:
             err = next((get_last_fetch_error(u) for u in attempted_urls if get_last_fetch_error(u)), None)
             if err:
                 MessageBox.warning(
                     self, tr("dlg.load_failed_title"),
-                    tr("dlg.load_failed_text").format(err=err)
+                    tr("dlg.load_failed_text").format(err=err),
+                    theme=self.theme,
                 )
             else:
                 MessageBox.warning(
                     self, tr("dlg.bad_link_title"),
-                    tr("dlg.bad_link_text")
+                    tr("dlg.bad_link_text"),
+                    theme=self.theme,
                 )
-            return
+            return False
 
         if is_expired:
             MessageBox.information(
                 self, tr("dlg.expired_title"),
-                tr("dlg.expired_text"))
+                tr("dlg.expired_text"),
+                theme=self.theme,
+            )
 
+        return True
+
+    def show_add_dialog(self):
+        d = AddServerDialog(self, self.theme)
+        if d.exec() != QDialog.Accepted:
+            return
+        self.import_from_text(d.get_server_key(), is_clipboard=False)
+
+
+    def _update_app_icon(self):
+        try:
+            from utils.icons import app_icon
+            ic = app_icon(self.theme, icon_path=self.icon_path)
+            if ic is not None and not getattr(ic, "isNull", lambda: False)():
+                self.setWindowIcon(ic)
+                app = QApplication.instance()
+                if app:
+                    app.setWindowIcon(ic)
+                if hasattr(self, "tray_manager") and self.tray_manager:
+                    self.tray_manager.set_icon(ic)
+        except Exception as e:
+            log.debug("Failed to update themed app icon: %s", e)
     def apply_theme_styles(self, refresh: bool = True):
+        from ui.theme_qss import build_app_stylesheet
         app = QApplication.instance()
         tt_style = self.theme.get_tooltip_style()
         if app and tt_style:
             app.setStyleSheet(tt_style)
         self.theme.apply_tooltip_palette()
-        self.container.setStyleSheet(
-            f"QFrame#rootContainer {{ background-color: {self.theme.surface}; border-radius: 32px; border: none; outline: none; }}\n{tt_style}")
-        self.taskbar_container.setStyleSheet("background: transparent; border: none;")
+        qss = build_app_stylesheet(self.theme)
+        self.container.setStyleSheet(f"{qss}\n{tt_style}" if tt_style else qss)
         self.header_bar.apply_theme(self.theme)
         self.screen_main.apply_theme(self.theme)
         self.screen_settings.apply_theme(self.theme)
@@ -1013,6 +1236,7 @@ class RoundedWindow(QWidget):
         self.taskbar.apply_theme(self.theme)
         if hasattr(self, "tray_manager") and self.tray_manager:
             self.tray_manager.apply_theme(self.theme)
+        self._update_app_icon()
         if hasattr(self, "bottom_fade") and self.bottom_fade:
             self.bottom_fade.theme = self.theme
             self.bottom_fade.update()
@@ -1021,22 +1245,46 @@ class RoundedWindow(QWidget):
         if refresh:
             self._refresh_server_list()
 
+    def retranslate_ui(self):
+        """Re-apply translated strings across UI components after a live language change."""
+        if hasattr(self, "header_bar") and self.header_bar:
+            self.header_bar.retranslate_ui()
+        if hasattr(self, "screen_main") and self.screen_main:
+            self.screen_main.retranslate_ui()
+        if hasattr(self, "screen_settings") and self.screen_settings:
+            self.screen_settings.retranslate_ui()
+        if hasattr(self, "screen_about") and self.screen_about:
+            self.screen_about.retranslate_ui()
+        if hasattr(self, "taskbar") and self.taskbar:
+            self.taskbar.retranslate_ui()
+        if hasattr(self, "tray_manager") and self.tray_manager:
+            self.tray_manager.retranslate_ui()
+        self._refresh_server_list()
+
     def quit_app(self):
-        self.connection_manager.disconnect()
-        try:
-            from utils.killswitch import KillSwitchManager
-            KillSwitchManager.get_instance().cleanup()
-        except (ImportError, AttributeError, OSError, RuntimeError) as e:
-            log.debug("Kill switch cleanup skipped on quit: %s", e)
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
+        if hasattr(self, "_geometry_save_timer"):
+            self._geometry_save_timer.stop()
+        self._persist_window_geometry()
+        if getattr(self, "log_dialog", None):
+            self.log_dialog.hide()
+        self.hide()
         self.tray_manager.hide()
+        QThreadPool.globalInstance().start(_ShutdownJob(self))
+
+    def _on_shutdown_finished(self):
         QApplication.quit()
 
     def closeEvent(self, event):
+        self._persist_window_geometry()
         if self.settings.get("minimize_to_tray", True) and self.tray_manager.tray_available:
             event.ignore()
             self.hide()
             self.notification_manager.notify_tray_minimized()
         else:
+            event.ignore()
             self.quit_app()
 
     def show_and_activate(self):

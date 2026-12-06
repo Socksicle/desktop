@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
     QFrame, QLabel
 )
 from PySide6.QtGui import QTextCursor
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 from utils.icons import set_button_icon as _set_btn_icon
 from utils.window_utils import configure_window, start_window_move
@@ -24,7 +24,12 @@ class ConnectionLogDialog(QDialog):
         self._dragging = False
         self._drag_pos = None
         self._log_buffer = collections.deque(maxlen=MAX_LOG_BLOCKS)
+        self._pending_lines = collections.deque(maxlen=MAX_LOG_BLOCKS)
         self._dirty = False
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(150)
+        self._flush_timer.timeout.connect(self._flush_pending_logs)
 
         # Standalone frameless window with independent taskbar presence
         self.setWindowFlags(Qt.Window)
@@ -139,27 +144,43 @@ class ConnectionLogDialog(QDialog):
         _set_btn_icon(self.close_hdr_btn, "close",
                       theme.on_surface_variant, 15, "✕")
 
+    def _move_cursor_to_end(self):
+        cursor = self.log_text.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.log_text.setTextCursor(cursor)
+
+    def _flush_pending_logs(self):
+        if not self._pending_lines:
+            return
+        chunk = "\n".join(self._pending_lines)
+        self._pending_lines.clear()
+        self.log_text.append(chunk)
+        self._move_cursor_to_end()
+
     def showEvent(self, event):
         super().showEvent(event)
         if self._dirty:
+            self._flush_timer.stop()
+            self._pending_lines.clear()
             self.log_text.setPlainText("\n".join(self._log_buffer))
-            cursor = self.log_text.textCursor()
-            cursor.movePosition(QTextCursor.End)
-            self.log_text.setTextCursor(cursor)
+            self._move_cursor_to_end()
             self._dirty = False
+        elif self._pending_lines:
+            self._flush_pending_logs()
 
     def add_log(self, message):
         clean_msg = _ANSI_RE.sub('', message)
         self._log_buffer.append(clean_msg)
         if self.isVisible():
-            self.log_text.append(clean_msg)
-            cursor = self.log_text.textCursor()
-            cursor.movePosition(QTextCursor.End)
-            self.log_text.setTextCursor(cursor)
+            self._pending_lines.append(clean_msg)
+            if not self._flush_timer.isActive():
+                self._flush_timer.start()
         else:
             self._dirty = True
 
     def clear_log(self):
+        self._flush_timer.stop()
+        self._pending_lines.clear()
         self._log_buffer.clear()
         self.log_text.clear()
         self._dirty = False

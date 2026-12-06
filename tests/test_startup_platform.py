@@ -54,13 +54,15 @@ def test_platform_env_and_handlers():
 
     # 3. High DPI policy platform handling
     app = mock.Mock()
-    with mock.patch.object(startup_utils, "is_windows", return_value=True):
+    with mock.patch.object(startup_utils, "is_windows", return_value=True), \
+         mock.patch.object(startup_utils, "_read_settings_file", return_value={}):
         startup_utils.apply_high_dpi_policy(app)
         app.setHighDpiScaleFactorRoundingPolicy.assert_called_once_with(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     app_linux = mock.Mock()
-    with mock.patch.object(startup_utils, "is_windows", return_value=False):
+    with mock.patch.object(startup_utils, "is_windows", return_value=False), \
+         mock.patch.object(startup_utils, "_read_settings_file", return_value={}):
         startup_utils.apply_high_dpi_policy(app_linux)
         app_linux.setHighDpiScaleFactorRoundingPolicy.assert_not_called()
 
@@ -90,6 +92,27 @@ def test_platform_env_and_handlers():
          mock.patch.object(startup_utils, "is_linux", return_value=True), \
          mock.patch.object(startup_utils, "LinuxDBusPowerNetworkFilter", side_effect=RuntimeError("fail")):
         assert startup_utils.install_native_handlers(app_linux, window) is None
+
+
+@pytest.mark.parametrize("stored,expected", [
+    ("0.75", "0.75"),
+    ("0.8", "0.8"),
+    (0.9, "0.9"),
+    ("1.25", "1.25"),
+    (1.5, "1.5"),
+    ("auto", None),
+    ("bogus", None),
+    ("0.5", None),
+    ("3", None),
+    (True, None),
+])
+def test_apply_high_dpi_policy_saved_scale(monkeypatch, stored, expected):
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    with mock.patch.object(startup_utils, "_read_settings_file",
+                           return_value={"scale": stored}), \
+         mock.patch.object(startup_utils, "is_windows", return_value=False):
+        startup_utils.apply_high_dpi_policy(mock.Mock())
+    assert os.environ.get("QT_SCALE_FACTOR") == expected
 
 
 def _make_msg(msg=0, wparam=0):
@@ -259,6 +282,19 @@ def test_autostart_lifecycle_cross_platform(tmp_path):
         assert "[Desktop Entry]" in content and "--minimized" in content
         assert startup_utils.set_autostart(False) is True
         assert startup_utils.is_autostart_enabled() is False
+
+    # 1b. AppImage autostart resolution
+    fake_appimage = tmp_path / "Socksicle.AppImage"
+    fake_appimage.write_text("mock-appimage")
+    with mock.patch.object(startup_utils, "is_linux", return_value=True), \
+         mock.patch.object(startup_utils, "is_windows", return_value=False), \
+         mock.patch.object(startup_utils, "get_autostart_desktop_path", return_value=desktop_file), \
+         mock.patch.dict(os.environ, {"APPIMAGE": str(fake_appimage)}):
+        assert startup_utils.set_autostart(True, app_path="/tmp/.mount_123/usr/bin/socksicle") is True
+        content = desktop_file.read_text(encoding="utf-8")
+        assert str(fake_appimage) in content
+        assert "/tmp/.mount_" not in content
+        startup_utils.set_autostart(False)
 
     # 2. Windows registry autostart lifecycle
     mock_winreg = mock.MagicMock()

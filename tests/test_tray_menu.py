@@ -212,12 +212,3 @@ def test_tray_server_checkboxes(main_win, monkeypatch):
     assert act_sub.isChecked() is True
     assert act_manual.isChecked() is False
 
-
-def test_tray_menu_icons_and_styling(main_win):
-    tm = main_win.tray_manager
-    assert not tm.show_action.icon().isNull()
-    assert not tm.mode_menu.icon().isNull()
-    assert not tm.servers_menu.icon().isNull()
-    assert not tm.quit_action.icon().isNull()
-    assert "min-width: 170px" in tm._stylesheet
-

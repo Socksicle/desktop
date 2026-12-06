@@ -2,7 +2,9 @@ import math
 from typing import Optional
 from PySide6.QtWidgets import QRadioButton, QSizePolicy
 from PySide6.QtCore import Qt, QPropertyAnimation, QEasingCurve, Property, QRectF, QPointF
-from PySide6.QtGui import QColor, QPainter, QBrush, QFont, QPen
+from PySide6.QtGui import QColor, QPainter, QBrush, QFont, QFontMetricsF, QPen
+
+from utils.font_utils import UI_FONT_FAMILIES
 
 _SHARED_FONTS: dict[str, QFont] = {}
 
@@ -10,26 +12,32 @@ _SHARED_FONTS: dict[str, QFont] = {}
 def _get_shared_fonts() -> dict[str, QFont]:
     if not _SHARED_FONTS:
         fn = QFont()
-        fn.setFamilies(["Segoe UI", "Noto Sans", "Liberation Sans", "Arial", "Noto Color Emoji"])
+        fn.setFamilies([*UI_FONT_FAMILIES, "Noto Color Emoji"])
         fn.setPointSize(9)
 
         fb = QFont()
-        fb.setFamilies(["Segoe UI", "Noto Sans", "Liberation Sans", "Arial", "Noto Color Emoji"])
+        fb.setFamilies([*UI_FONT_FAMILIES, "Noto Color Emoji"])
         fb.setPointSize(9)
         fb.setWeight(QFont.DemiBold)
 
         fs = QFont()
-        fs.setFamilies(["Segoe UI", "Noto Sans", "Liberation Sans", "Arial"])
+        fs.setFamilies(UI_FONT_FAMILIES)
         fs.setPointSize(8)
 
         ff = QFont()
         ff.setFamilies(["Segoe UI Emoji", "Noto Color Emoji"])
         ff.setPointSize(11)
 
+        fbadge = QFont()
+        fbadge.setFamilies(UI_FONT_FAMILIES)
+        fbadge.setPixelSize(10)
+        fbadge.setWeight(QFont.DemiBold)
+
         _SHARED_FONTS["normal"] = fn
         _SHARED_FONTS["bold"] = fb
         _SHARED_FONTS["sub"] = fs
         _SHARED_FONTS["flag"] = ff
+        _SHARED_FONTS["badge"] = fbadge
     return _SHARED_FONTS
 
 
@@ -52,9 +60,11 @@ class AnimatedRadioButton(QRadioButton):
         self._font_bold = fonts["bold"]
         self._font_sub = fonts["sub"]
         self._font_flag = fonts["flag"]
+        self._font_badge = fonts["badge"]
 
         self.flag_emoji = "🌐"
         self.host_text = ""
+        self.badge_text = ""
 
         self.setFixedHeight(48)
         self.setCursor(Qt.PointingHandCursor)
@@ -179,14 +189,23 @@ class AnimatedRadioButton(QRadioButton):
 
         text_avail_w = max(40.0, w - text_x - self._actions_width - 8.0)
 
+        badge_text = getattr(self, "badge_text", "")
+        badge_gap = 6.0
+        badge_w = 0.0
+        if badge_text:
+            badge_w = QFontMetricsF(self._font_badge).horizontalAdvance(badge_text) + 14.0
+            name_avail_w = max(24.0, text_avail_w - badge_w - badge_gap)
+        else:
+            name_avail_w = text_avail_w
+
         name_text = self.text()
         p.setFont(self._font_bold if is_active else self._font_normal)
         p.setPen(accent_color if is_active else QColor(self.theme.on_surface))
 
-        elided_name = p.fontMetrics().elidedText(name_text, Qt.ElideRight, int(text_avail_w))
+        elided_name = p.fontMetrics().elidedText(name_text, Qt.ElideRight, int(name_avail_w))
 
         if self.host_text:
-            p.drawText(int(text_x), 5, int(text_avail_w), 20, Qt.AlignVCenter | Qt.AlignLeft, elided_name)
+            p.drawText(int(text_x), 5, int(name_avail_w), 20, Qt.AlignVCenter | Qt.AlignLeft, elided_name)
 
             p.setFont(self._font_sub)
             muted_color = QColor(getattr(self.theme, "outline", "#938F99"))
@@ -194,7 +213,23 @@ class AnimatedRadioButton(QRadioButton):
             elided_host = p.fontMetrics().elidedText(self.host_text, Qt.ElideRight, int(text_avail_w))
             p.drawText(int(text_x), 23, int(text_avail_w), 18, Qt.AlignVCenter | Qt.AlignLeft, elided_host)
         else:
-            p.drawText(int(text_x), 0, int(text_avail_w), int(h), Qt.AlignVCenter | Qt.AlignLeft, elided_name)
+            p.drawText(int(text_x), 0, int(name_avail_w), int(h), Qt.AlignVCenter | Qt.AlignLeft, elided_name)
+
+        if badge_text:
+            p.setFont(self._font_bold if is_active else self._font_normal)
+            name_w = p.fontMetrics().horizontalAdvance(elided_name)
+            badge_h = 17.0
+            badge_x = text_x + name_w + badge_gap
+            badge_y = (5.0 + (20.0 - badge_h) / 2.0) if self.host_text else ((h - badge_h) / 2.0)
+            badge_rect = QRectF(badge_x, badge_y, badge_w, badge_h)
+            badge_bg = QColor(getattr(self.theme, "secondary_container", "#3F4759"))
+            badge_fg = QColor(getattr(self.theme, "on_secondary_container", "#DBE2F9"))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(badge_bg))
+            p.drawRoundedRect(badge_rect, 7.0, 7.0)
+            p.setFont(self._font_badge)
+            p.setPen(badge_fg)
+            p.drawText(badge_rect, Qt.AlignCenter, badge_text)
 
     def getBgColor(self):
         return self._bg_color

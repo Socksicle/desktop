@@ -30,7 +30,7 @@ def test_clean_stale_linux_without_root_warns(monkeypatch, caplog):
                         lambda cmd, **kwargs: executed.append(cmd))
 
     ks = KillSwitchManager()
-    with caplog.at_level("WARNING", logger="killswitch"):
+    with caplog.at_level("DEBUG", logger="killswitch"):
         assert ks.clean_stale_rules() is False
     assert not executed
     assert "without root" in caplog.text

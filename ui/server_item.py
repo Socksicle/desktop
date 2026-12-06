@@ -125,6 +125,11 @@ class ServerItem(QFrame):
 
         self._clean_name = clean_text
         self.radio.flag_emoji = flag
+        if server:
+            from utils.engines.common import needs_xray_bridge
+            self.radio.badge_text = "xray" if needs_xray_bridge(server) else ""
+        else:
+            self.radio.badge_text = ""
         self._apply_display_name()
 
         if server:

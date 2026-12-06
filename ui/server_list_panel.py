@@ -18,6 +18,7 @@ from utils.ping import AsyncBatchPingJob, DEFAULT_PING_CONCURRENCY
 from utils.server_model import server_identity
 from utils.i18n import tr
 from utils.icons import set_label_icon
+from utils.server_filter import filter_servers, matches_server, parse_search_query
 
 log = logging.getLogger(__name__)
 
@@ -191,13 +192,6 @@ class ServerListPanel(QWidget):
                 elif w is not None:
                     w.deleteLater()
                 else:
-                    if item is not getattr(self, "_bottom_spacer", None):
-                        if shiboken6 is not None:
-                            try:
-                                if shiboken6.isValid(item):
-                                    shiboken6.delete(item)
-                            except (RuntimeError, TypeError) as e:
-                                log.debug("Failed to delete C++ wrapper for layout item: %s", e)
                     del item
 
             pool = WidgetPool(detached_items, detached_cards)
@@ -205,16 +199,17 @@ class ServerListPanel(QWidget):
             self._group_cards = []
 
             flat_index = {id(s): i for i, s in enumerate(servers)}
-            query = self._query.strip().lower()
+            query = self._query.strip()
+            parsed_query = parse_search_query(query)
 
             total_visible = 0
             if groups:
                 for g in groups:
                     exp = (not bool(g.get("collapsed", False))) or bool(query)
                     if exp:
-                        total_visible += len(self._filter_group(g.get("servers", []), query))
+                        total_visible += len(self._filter_group(g.get("servers", []), parsed_query))
             else:
-                total_visible = len(self._filter_group(servers, query))
+                total_visible = len(self._filter_group(servers, parsed_query))
 
             is_virtual = total_visible > 30
             if is_virtual:
@@ -223,7 +218,7 @@ class ServerListPanel(QWidget):
             if groups:
                 for group in groups:
                     group_servers = group.get("servers", [])
-                    visible = self._filter_group(group_servers, query)
+                    visible = self._filter_group(group_servers, parsed_query)
                     if query and not visible:
                         continue
 
@@ -247,7 +242,7 @@ class ServerListPanel(QWidget):
                         for srv in visible:
                             self._place_server_item(srv, connected_server_key, flat_index, pool.take_item)
             else:
-                visible = self._filter_group(servers, query)
+                visible = self._filter_group(servers, parsed_query)
                 if is_virtual:
                     vg = VirtualGroup("", visible, flat_index, is_expanded=True)
                     layout.addWidget(vg.top_spacer)
@@ -292,19 +287,10 @@ class ServerListPanel(QWidget):
             self._button_group.blockSignals(False)
             self.setUpdatesEnabled(True)
 
-    def _filter_group(self, servers, query: str):
+    def _filter_group(self, servers, query):
         if not query:
             return list(servers)
-        out = []
-        for s in servers:
-            name = (getattr(s, "name", "") or "").lower()
-            host = (getattr(s, "host", "") or "").lower()
-            proto = getattr(s, "protocol", None)
-            proto_label = (getattr(proto, "value", "") or "").lower()
-            flag = (getattr(s, "flag", "") or "").lower()
-            if query in name or query in host or query in proto_label or query in flag:
-                out.append(s)
-        return out
+        return filter_servers(servers, query)
 
     def _place_server_item(self, server, connected_server_key, flat_index, take_fn):
         """Add a row for ``server``, reusing a detached row when available."""
@@ -417,7 +403,7 @@ class ServerListPanel(QWidget):
         # The row owns its server object: emit it directly instead of a
         # flat-list index. The flat list mixes manual and subscription
         # servers (and depends on filter/collapse state), while deletion
-        # targets the manual list — an index cannot identify the row.
+        # targets the manual list - an index cannot identify the row.
         self.serverDeleted.emit(server)
 
     def set_query(self, text: str):
@@ -431,13 +417,12 @@ class ServerListPanel(QWidget):
 
 
     def _filter_current(self, query: str):
+        parsed = parse_search_query(query) if query else None
         for item in self._server_items:
-            if not query:
+            if not parsed or parsed.is_empty:
                 item.setVisible(True)
                 continue
-            name = (item.radio.text() or "").lower()
-            host = (getattr(item.server, "host", "") or "").lower()
-            item.setVisible(query in name or query in host)
+            item.setVisible(matches_server(item.server, parsed))
 
     @Slot(object, float)
     def _apply_ping_result(self, server_id: int, ms: float):
@@ -538,8 +523,10 @@ class ServerListPanel(QWidget):
         if not (0 <= idx < len(self._last_servers)):
             return False
         srv = self._last_servers[idx]
+        query = self._query.strip()
+        if query and not matches_server(srv, parse_search_query(query)):
+            return False
         if self._last_groups:
-            query = self._query.strip().lower()
             for g in self._last_groups:
                 expanded = (not bool(g.get("collapsed", False))) or bool(query)
                 if any(id(s) == id(srv) for s in g.get("servers", [])):

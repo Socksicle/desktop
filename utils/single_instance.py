@@ -75,7 +75,9 @@ def notify_running_instance(
     if is_windows():
         try:
             import ctypes
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                windll.user32.AllowSetForegroundWindow(-1)
         except Exception as e:
             log.debug("AllowSetForegroundWindow failed: %s", e)
 

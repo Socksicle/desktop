@@ -171,22 +171,37 @@ def test_read_limited_body_chunked():
 
 
 def test_read_limited_body_slowloris_timeout():
+    import socket
     import time
+    from types import SimpleNamespace
+
+    class SlowSocket:
+        timeout = None
+
+        def settimeout(self, value):
+            self.timeout = value
 
     class SlowlorisResp:
         headers = {}
 
         def __init__(self):
-            self.count = 0
+            self.sock = SlowSocket()
+            self.fp = SimpleNamespace(raw=SimpleNamespace(_sock=self.sock))
 
         def read(self, size=-1):
-            self.count += 1
-            time.sleep(0.02)
-            return b"x"
+            if self.sock.timeout is None:
+                time.sleep(0.08)
+                return b""
+            time.sleep(self.sock.timeout)
+            raise socket.timeout("read timed out")
 
     resp = SlowlorisResp()
+    started = time.monotonic()
     with pytest.raises(TimeoutError):
         sf._read_limited_body(resp, timeout=0.05)
+    assert time.monotonic() - started < 0.15
+    # Allow float64 precision loss when subtracting large time.monotonic() values on Windows.
+    assert resp.sock.timeout <= 0.05 + 1e-9
 
 
 

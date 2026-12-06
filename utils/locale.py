@@ -3,6 +3,7 @@
 Stores keep raw epoch ints; this module formats at display time
 in the active language.
 """
+import math
 import time
 from datetime import datetime
 
@@ -16,19 +17,19 @@ def format_subscription_subtitle(expires_at: float | int | None, now: float | No
     remaining = expires_at - (now if now is not None else time.time())
     if remaining <= 0:
         return tr("sub.expired")
-    days = int(remaining // 86400)
-    if days > 0:
-        return tr("sub.expiring_days").format(days=days)
-    return tr("sub.unlimited")
+    days = max(1, int(math.ceil(remaining / 86400)))
+    return tr("sub.expiring_days").format(days=days)
 
 
-def format_days_remaining(expire_ts: float, now: float | None = None) -> str:
+def format_days_remaining(expire_ts: float | int | None, now: float | None = None) -> str:
     """Expiry card line for raw ``expire_ts`` epoch."""
+    if not expire_ts or expire_ts <= 0:
+        return tr("sub.unlimited")
     remaining = expire_ts - (now if now is not None else time.time())
-    days = int(remaining // 86400)
-    if days > 0:
-        return trn("sub.days_left", days).format(n=days)
-    return tr("sub.expired_long")
+    if remaining <= 0:
+        return tr("sub.expired_long")
+    days = max(1, int(math.ceil(remaining / 86400)))
+    return trn("sub.days_left", days).format(n=days)
 
 
 def format_traffic(used_bytes: int, total_bytes: int) -> str:

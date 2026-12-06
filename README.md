@@ -1,158 +1,175 @@
-# Socksicle
+<div align="center"> <img src="icon.svg" width="88" height="88" alt="Socksicle Logo">
+  <h1>Socksicle</h1>
+<p>
+    <a href="https://github.com/Socksicle/desktop/releases"><img src="https://img.shields.io/github/v/release/Socksicle/desktop?include_prereleases&style=flat-square&label=release&labelColor=1D1B20&color=6750A4" alt="Release"></a>
+    <a href="https://github.com/Socksicle/desktop/releases"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-6750A4?style=flat-square&labelColor=1D1B20" alt="Platform"></a>
+    <a href="https://github.com/Socksicle/desktop/actions"><img src="https://img.shields.io/github/actions/workflow/status/Socksicle/desktop/release.yml?style=flat-square&label=build&labelColor=1D1B20" alt="Build"></a>
+  <a href="https://github.com/Socksicle/desktop/releases"><img src="https://img.shields.io/badge/status-beta-EAB308?style=flat-square&labelColor=1D1B20" alt="Status: Beta"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Socksicle/desktop?style=flat-square&labelColor=1D1B20&color=6750A4" alt="License"></a>
+    <a href="https://t.me/iwtsddev"><img src="https://img.shields.io/badge/Telegram-%40iwtsddev-26A5E4?style=flat-square&logo=telegram&logoColor=white&labelColor=1D1B20" alt="Telegram"></a>
+</p>
+ 
+[English](README.md) · [Русский](README_ru.md) · [简体中文](README_zh.md)
 
-[English](README.md) | [Русский](README_ru.md) | [简体中文](README_zh.md)
+Socksicle is a desktop proxy client for Windows and Linux with a Material 3 interface.
 
-Socksicle is a desktop proxy client for Windows and Linux with a Material 3 interface. It configures and manages standalone proxy cores ([sing-box](https://github.com/SPlayer/sing-box) and [Xray-core](https://github.com/XTLS/Xray-core)), routing traffic through a local SOCKS5 proxy or a system-wide TUN adapter.
+<br>
 
-> **Status:** Early development (`0.1.2-rc.1`). Expect bugs and breaking changes.
-
-| Main | Settings | About |
+| Main window | Settings | About |
 |:---:|:---:|:---:|
-| <img src="assets/readme/main.png" width="260" alt="Main window"> | <img src="assets/readme/settings.png" width="260" alt="Settings screen"> | <img src="assets/readme/about.png" width="260" alt="About screen"> |
+| <img src="assets/readme/main.png" width="260" alt="Socksicle main window"> | <img src="assets/readme/settings.png" width="260" alt="Socksicle settings screen"> | <img src="assets/readme/about.png" width="260" alt="Socksicle about screen"> |
+
+ </div>
 
 ## Features
 
-- **Protocols:** Shadowsocks, VLESS, VMess, Hysteria 2, Trojan, and TUIC.
-- **Engines:** Automatic selection between `sing-box` and `Xray`, or manual override per profile.
-- **Routing modes:** Local SOCKS5 proxy (`127.0.0.1:1080` by default) or system-wide TUN.
-- **Subscriptions:** Import from HTTPS URLs (plain text, Base64, or SIP008 JSON) with auto-updates.
-- **Protection:** Built-in Kill Switch (Windows Firewall / Linux nftables) and SSRF-safe subscription fetching.
-- **Latency testing:** Real-time TCP handshake and HTTP latency checks.
-- **Design:** Modern Material 3 UI with dark/light themes and tray support.
+- **Protocols:** Shadowsocks (with SIP003 plugins), VLESS, VMess, Hysteria 2, Trojan, TUIC, AnyTLS, SOCKS5, HTTP/HTTPS, and SSH.
+- **Routing:** Rules by application, domain, and IP/CIDR, plus routing profiles.
+- **Cores:** sing-box and Xray (fully automatic selection: sing-box + transparent Xray bridge).
+- **Modes:** Local SOCKS5/HTTP proxy, system-wide TUN, and LAN Proxy Gateway (with optional auth & QR code).
+- **Subscriptions:** HTTPS, Base64, and SIP008 import with automatic updates.
+- **Security:** SSRF protection and safe redirects.
+- **Extras:** latency checks, system tray, and light/dark themes.
 
-## Protocol Support
+> Subscriptions require HTTPS and are protected against unsafe destinations, redirects, oversized responses, and timeouts. See [Security](SECURITY.md) for vulnerability reporting and local-data details.
 
-| Protocol | Engine | Notes |
-|---|---|---|
-| **Shadowsocks** | sing-box, Xray | SIP003 plugins are parsed but not forwarded to cores |
-| **VLESS** | sing-box, Xray | XHTTP transport requires Xray |
-| **VMess** | sing-box, Xray | TCP, WebSocket, gRPC |
-| **Hysteria 2** | sing-box | Requires both obfs type and password if obfs is enabled |
-| **Trojan** | sing-box | Standard TLS transport |
-| **TUIC** | sing-box | TUIC v5 |
+## Protocol support
 
-Accepted link formats:
-```text
-ss://  vless://  vmess://  hysteria2://  hy2://  trojan://  trojan-go://  tuic://  tws3://
-```
+| Protocol | Testing status |
+|---|---|
+| Shadowsocks | Tested |
+| VLESS | Tested (including XHTTP) |
+| VMess | Not tested |
+| Hysteria 2 | Tested |
+| Trojan | Not tested |
+| TUIC | Not tested |
+| AnyTLS | Not tested |
+| SOCKS (4/4a/5) | Not tested |
+| HTTP / HTTPS | Not tested |
+| SSH | Not tested |
 
-## Installation
+## Download and Install
 
-Download prebuilt packages from [GitHub Releases](https://github.com/Socksicle/desktop/releases).
+Download the latest packages from [GitHub Releases](https://github.com/Socksicle/desktop/releases). Native packages currently target x86-64.
 
 ### Linux
 
-- **One-line install (Recommended):**
-  ```bash
-  curl -fsSL https://iwtsd.online/socksicle/get | bash
-  ```
+Install using the official installer:
 
-- **Manual Download:**
-  Download the AppImage or `.tar.xz` archive from releases:
-  ```bash
-  # AppImage:
-  chmod +x Socksicle-<version>-x86_64.AppImage
-  ./Socksicle-<version>-x86_64.AppImage
+**AppImage**
+```bash
+curl -fsSL https://iwtsd.online/socksicle/get | bash
+```
 
-  # Or extract tar.xz:
-  tar -xf Socksicle-<version>-Linux-x86_64.tar.xz
-  ./Socksicle/socksicle
-  ```
+**Install from source (recommended)**
+```bash
+curl -fsSL https://iwtsd.online/socksicle/get | bash -s -- --source
+```
+
+The source installer uses system Python and Qt libraries, creates an isolated virtual environment, installs the required core, and configures desktop integration.
+
+You can also manually download and run an AppImage or extract a `.tar.xz` archive from GitHub Releases.
+
+See [`packaging/linux/install.sh`](packaging/linux/install.sh) before running the installer. Linux TUN mode may request Polkit authorization to grant network capabilities to the core.
 
 ### Windows
 
-- **Installer:** Run `Socksicle-Setup-<version>-x64.exe`.
-- **Portable:** Extract `Socksicle-<version>-Windows-Portable-x64.zip` and run `Socksicle.exe`.
+Download and run `Socksicle-Setup-<version>-x64.exe`, or use a portable ZIP archive.
 
-### Release Editions & Archive Types
+TUN mode requires administrator authorization and the bundled Wintun driver.
 
-Every release is published in three editions depending on the bundled proxy cores:
+### Release Editions
 
-| Edition | Bundled Cores | Best For |
-|---|---|---|
-| **Standard** *(default)* | `sing-box` (+ `wintun.dll` on Windows) | Most users. Ready out of the box with optimal resource usage. |
-| **With Xray** (`With-Xray`) | `sing-box` + `Xray-core` (+ geo-databases) | Full protocol support, including VLESS XHTTP and Xray-specific features. |
-| **Coreless** (`Coreless`) | *None* | Minimal package size (~20 MB). Uses cores from your system `PATH` or placed manually in `bin/`. |
+| Edition | Included cores | 
+|---|---|
+| Standard | `sing-box`, Xray |
+| Without-Xray | `sing-box` |
+| Coreless | None |
 
-#### File Formats:
-- **Windows:**
-  - `Socksicle-Setup-*.exe` — Installer with desktop shortcuts and uninstaller.
-  - `Socksicle-*-Windows-Portable-*.zip` — Standalone portable folder, no installation required.
-- **Linux:**
-  - `Socksicle-*.AppImage` — Self-contained single-file executable for any modern Linux distribution.
-  - `Socksicle-*.tar.xz` — Portable archive containing the binary, libraries, and desktop entry.
+The Standard edition bundles both `sing-box` and Xray, providing out-of-the-box support for all transports (including VLESS XHTTP). The Without-Xray edition includes only `sing-box` for users who do not require Xray. Coreless packages require compatible cores in `bin/` or on `PATH`.
+
+Linux releases include all three editions as AppImage and `.tar.xz`. Windows releases provide Standard and Without-Xray installers, plus all three portable editions.
 
 ## Quick Start
 
-1. **Add a server:** Click **Add** and paste a node link (`vless://`, `ss://`, etc.) or import a subscription URL.
-2. **Choose mode:**
-   - **SOCKS5 (default):** Configure your browser or apps to use `127.0.0.1:1080`.
-   - **TUN:** Routes all system traffic through the proxy.
-3. **Connect:** Click the power button.
+1. Launch Socksicle and add a server using a supported link or HTTPS subscription.
+2. Select a server and connection mode:
+   - **SOCKS5:** local proxy at `127.0.0.1:1080` (or configured port).
+   - **TUN:** routes system traffic through the proxy. Requires platform-specific permissions and may conflict with other VPN or firewall software.
+3. Connect.
 
-> **TUN Requirements:**
-> - **Windows:** Requires Administrator privileges and `wintun.dll` placed next to `sing-box.exe`.
-> - **Linux:** Requires `pkexec` (Polkit) for network configuration permissions.
+## Run from Source
 
-## Running from Source
-
-Requirements: Python 3.10+ and external core binaries.
+**Requirements:** Python 3.10+, Qt system libraries (Linux), and compatible proxy core binaries.
 
 ```bash
-# Clone repository
-git clone https://github.com/socksicle/desktop.git
+git clone https://github.com/Socksicle/desktop.git
 cd desktop
-
-# Setup virtual environment
 python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\Activate.ps1
-
-# Install dependencies
-pip install -e ".[dev]"
-
-# Run
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
 python main.py
 ```
 
-### Core Binaries
+On Windows PowerShell, activate the environment with:
 
-When running from source, download the cores and place them in `bin/` or in your system `PATH`:
+```powershell
+.venv\Scripts\Activate.ps1
+```
+
+### Proxy Cores
+
+Place compatible binaries in `bin/`, your system `PATH`, or the per-user configuration directory.
+
+| Core | Required version / files |
+|---|---|
+| sing-box | 1.14 or newer |
+| Xray | 26 or newer |
+| Wintun | `wintun.dll` (Windows TUN) |
+
+User configuration directories:
+- **Windows:** `%APPDATA%\socksicle\bin\`
+- **Linux:** `~/.config/socksicle/bin/`
+
+Expected directory structure:
 
 ```text
 bin/
 ├── singbox/
-│   ├── sing-box          # Linux
-│   ├── sing-box.exe      # Windows (requires sing-box >= 1.14)
-│   └── wintun.dll        # Windows (required for TUN)
+│   ├── sing-box
+│   ├── sing-box.exe
+│   └── wintun.dll
 └── xray/
-    ├── xray              # Linux
-    └── xray.exe          # Windows
+    ├── xray
+    └── xray.exe
 ```
 
-CLI flags:
-- `--minimized`: Start minimized to the system tray.
-- `--debug`: Enable verbose core logs.
+### Command-line Options
 
-## Configuration & Logs
+- `--minimized`, `-m`: start minimized to the system tray.
+- `--debug`: enable full sing-box debug logging.
+## Configuration and logs
 
-| OS | Config Directory | Log Directory |
+| Platform | Configuration | Logs |
 |---|---|---|
-| **Windows** | `%APPDATA%\socksicle\` | `%LOCALAPPDATA%\socksicle\logs\` |
-| **Linux** | `~/.config/socksicle/` | `~/.config/socksicle/logs/` |
+| Windows | `%APPDATA%\socksicle\` | `%LOCALAPPDATA%\socksicle\logs\` |
+| Linux | `$XDG_CONFIG_HOME/socksicle/` (default `~/.config/socksicle/`) | `logs/` inside the configuration directory |
 
-Settings, servers, and subscriptions are stored as plain JSON in the config directory. Sensitive fields (passwords, UUIDs, private keys) are encrypted with AES-256-GCM before saving to disk.
+Settings, server profiles, and subscription data are stored locally. Some credential fields are encrypted at rest with AES-GCM, but the encryption key is bundled with the application; this is not a secure vault and does not protect data from someone who can access the same account or application files. Exported profiles may contain credentials in plaintext. Protect your configuration directory and exports accordingly.
 
-## Known Limitations
+## Known Issues
 
-- **TUN & Kill Switch:** Both features are currently in beta. If the app crashes ungracefully, network routes or firewall rules may need to be cleared manually or reset by reopening Socksicle.
-- **Xray DoT:** Xray does not support DNS-over-TLS (`tls://`). Use DNS-over-HTTPS (`https://`) or switch to sing-box if DoT is required.
+- **TUN:** Behavior depends on OS firewall, routing, and other VPN software. After an interrupted session, verify your network state before assuming protection is active.
+- **VLESS XHTTP:** Requires the Xray core.
 - **macOS:** Not supported.
 
-## Community & Feedback
+## Help and Contributing
 
-- Issues & Bug Reports: [GitHub Issues](https://github.com/Socksicle/desktop/issues)
-- News & Updates: Telegram [@iwtsddev](https://t.me/iwtsddev)
+- **Issues:** [Report bugs or request features](https://github.com/Socksicle/desktop/issues).
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contribution guidelines.
+- **Security:** Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+- **Community:** [Telegram](https://t.me/iwtsddev).
 
 ## License
 
-[MIT](LICENSE). `sing-box` and `Xray-core` are separate projects licensed under their own respective terms.
+Socksicle is licensed under [MIT](LICENSE). Third-party components retain their respective licenses.

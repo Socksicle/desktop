@@ -194,7 +194,8 @@ class BlobAvatarView(QWidget):
             gy = (size - glyph_size) / 2.0
             painter.drawPixmap(int(gx), int(gy), pm)
         else:
-            font = QFont("Segoe UI", int(size * 0.38), QFont.Bold)
+            from utils.font_utils import ui_font
+            font = ui_font(int(size * 0.38), QFont.Bold)
             painter.setFont(font)
             painter.setPen(self._color_on_accent)
             painter.drawText(QRectF(0, 0, size, size), Qt.AlignCenter, "🧦")

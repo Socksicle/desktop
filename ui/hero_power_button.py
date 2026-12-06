@@ -25,12 +25,17 @@ class HeroPowerButton(QWidget):
         self._is_connected = False
         self._is_connecting = False
         self._spin_angle = 0.0
+        self._m3_phase = 0.0
+        self._m3_base_rot = -90.0
         self._settle_start_angle = -90.0
+        self._settle_start_sweep = 90.0
         self._disconnect_start_angle = -180.0
         self._progress = 0.0  # 0.0 = Disconnected, 1.0 = Connected
 
         self._color_accent = QColor("#D0BCFF")
         self._color_on_accent = QColor("#381E72")
+        self._color_container = QColor("#354479")
+        self._color_on_container = QColor("#DCE1FF")
         self._color_muted = QColor("#938F99")
         self._color_surface = QColor("#1A1624")
 
@@ -42,6 +47,7 @@ class HeroPowerButton(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._spin_timer = QTimer(self)
+        self._spin_timer.setTimerType(Qt.PreciseTimer)
         self._spin_timer.setInterval(16)
         self._spin_timer.timeout.connect(self._on_spin_tick)
 
@@ -50,34 +56,44 @@ class HeroPowerButton(QWidget):
 
     def _on_spin_tick(self):
         # Decreasing angle: Qt arcs run counter-clockwise, so this spins
-        # the connecting arcs clockwise (to the right).
+        # the connecting arc clockwise (to the right).
         self._spin_angle = (self._spin_angle - 4.0) % 360.0
+        prev_phase = self._m3_phase
+        self._m3_phase = (self._m3_phase + 0.012) % 1.0
+        if self._m3_phase < prev_phase:
+            # Advance base offset by 245 deg on wrap so the M3 arc stays continuous.
+            self._m3_base_rot = (self._m3_base_rot - 245.0) % 360.0
         self.update()
 
-    def _ring_frame(self, progress: float) -> tuple:
-        """Rotation and arc length of the settling ring at ``progress``.
-
-        Angle smoothly advances clockwise from _settle_start_angle,
-        and arcs seamlessly expand from 115 deg to 180 deg to close the ring.
-        """
-        rot_deg = self._settle_start_angle - (progress - 0.4) / 0.6 * 90.0
-        if progress <= 0.4:
-            arc_len = 115.0
+    def _connecting_m3_arc(self) -> tuple[float, float]:
+        """Return (start_deg, sweep_deg) for a single M3 stretchy indeterminate arc."""
+        t = self._m3_phase
+        if t < 0.5:
+            k = t * 2.0
+            ease = k * k * (3.0 - 2.0 * k)
+            head = ease * 245.0
+            tail = 0.0
         else:
-            join_frac = min(1.0, max(0.0, (progress - 0.4) / 0.6))
-            arc_len = 115.0 + (180.0 - 115.0) * join_frac
+            k = (t - 0.5) * 2.0
+            ease = k * k * (3.0 - 2.0 * k)
+            head = 245.0
+            tail = ease * 245.0
+        sweep_deg = 25.0 + (head - tail)
+        start_deg = self._m3_base_rot + self._spin_angle - tail
+        return start_deg, sweep_deg
+
+    def _ring_frame(self, progress: float) -> tuple:
+        """Rotation and arc length of the single settling arc as it closes to 360 deg."""
+        join_frac = min(1.0, max(0.0, (progress - 0.4) / 0.6))
+        rot_deg = self._settle_start_angle - join_frac * 90.0
+        arc_len = self._settle_start_sweep + (360.0 - self._settle_start_sweep) * join_frac
         return rot_deg, arc_len
 
     def _disconnect_ring_frame(self, progress: float) -> tuple:
-        """Rotation and arc length of the dissolving ring during turn-off.
-
-        As progress drops from 1.0 to 0.0:
-        The closed 180° ring breaks apart into two arcs, shrinking from 180°
-        down to 80°, while continuing to rotate clockwise with natural inertia.
-        """
+        """Rotation and arc length of the single dissolving arc during turn-off."""
         t = 1.0 - max(0.0, min(1.0, progress))
-        rot_deg = self._disconnect_start_angle - t * 80.0
-        arc_len = max(60.0, 180.0 - 100.0 * min(1.0, t * 1.3))
+        rot_deg = self._disconnect_start_angle - t * 90.0
+        arc_len = max(40.0, 260.0 - 220.0 * min(1.0, t * 1.2))
         return rot_deg, arc_len
 
     def get_progress(self) -> float:
@@ -93,6 +109,12 @@ class HeroPowerButton(QWidget):
         self.theme = theme
         self._color_accent = QColor(getattr(theme, "primary", "#D0BCFF"))
         self._color_on_accent = QColor(getattr(theme, "on_primary", "#381E72"))
+        raw_container = QColor(getattr(theme, "primary_container", "#354479"))
+        if getattr(theme, "is_dark", True):
+            self._color_container = self._blend_color(raw_container, self._color_accent, 0.18)
+        else:
+            self._color_container = raw_container
+        self._color_on_container = QColor(getattr(theme, "on_primary_container", "#DCE1FF"))
         self._color_muted = QColor(getattr(theme, "outline", "#938F99"))
         self._color_surface = QColor(getattr(theme, "surface", "#1A1624"))
         self.update()
@@ -117,7 +139,9 @@ class HeroPowerButton(QWidget):
             self._anim.start()
             self._spin_timer.start()
         else:
-            self._settle_start_angle = self._spin_angle
+            start_deg, sweep_deg = self._connecting_m3_arc()
+            self._settle_start_angle = start_deg
+            self._settle_start_sweep = sweep_deg
             self._spin_timer.stop()
             self.update()
 
@@ -173,95 +197,64 @@ class HeroPowerButton(QWidget):
 
         cx = w / 2.0
         cy = h / 2.0
-        density = 1.0
-        stroke_width = 3.5 * density
-        radius = min(cx, cy) - stroke_width - 4.0 * density
+        stroke_width = 4.0
+        outer_r = min(cx, cy) - 4.0
+        inner_r = outer_r - 11.0
+        arc_r = inner_r + 5.5
 
         p = self._progress
 
-        # 1. Draw Disconnected State Fill & Crisp Edge Outline
-        if p < 1.0:
-            fill_alpha = int((1.0 - p) * 255)
-            if fill_alpha > 0:
-                fill_color = QColor(self._color_accent.red(), self._color_accent.green(), self._color_accent.blue(), min(255, fill_alpha))
-                painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(fill_color))
-                # Subtle outward expansion on disconnect fill
-                if not self._is_connected and not self._is_connecting:
-                    fill_r = radius * (0.94 + 0.06 * min(1.0, (1.0 - p) * 1.2))
-                else:
-                    fill_r = radius
-                painter.drawEllipse(QPointF(cx, cy), fill_r, fill_r)
-
-            edge_alpha = int((1.0 - p) * 0x18)
-            if edge_alpha > 0:
-                edge_pen = QPen(QColor(255, 255, 255, min(255, edge_alpha)), 1.0)
-                painter.setPen(edge_pen)
-                painter.setBrush(Qt.NoBrush)
-                painter.drawEllipse(QPointF(cx, cy), radius, radius)
-
-        # 2. Draw Connecting / Connected Ring Animation
-        ring_rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
-
+        # 1. Outer soft halo (grows and fades in when connected)
         if p > 0.0:
-            # Subtle translucent inner glow when connected (strictly inside ring)
-            glow_alpha = int(p * 0x22)
-            if glow_alpha > 0:
-                glow_color = QColor(self._color_accent.red(), self._color_accent.green(), self._color_accent.blue(), min(255, glow_alpha))
+            halo_alpha = int(p * 52)
+            if halo_alpha > 0:
+                halo_color = QColor(
+                    self._color_accent.red(),
+                    self._color_accent.green(),
+                    self._color_accent.blue(),
+                    min(255, halo_alpha),
+                )
                 painter.setPen(Qt.NoPen)
-                painter.setBrush(QBrush(glow_color))
-                painter.drawEllipse(QPointF(cx, cy), radius - stroke_width / 2.0, radius - stroke_width / 2.0)
+                painter.setBrush(QBrush(halo_color))
+                halo_r = inner_r + (outer_r - inner_r) * p
+                painter.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
 
+        # 2. Inner filled circle: primary (disconnected) -> primary_container (connected)
+        inner_fill = self._blend_color(self._color_accent, self._color_container, p)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(inner_fill))
+        painter.drawEllipse(QPointF(cx, cy), inner_r, inner_r)
+
+        # 3. Single stretchy M3 indeterminate arc while connecting / settling
+        ring_rect = QRectF(cx - arc_r, cy - arc_r, arc_r * 2.0, arc_r * 2.0)
+        if p > 0.0 and (self._is_connecting or p < 0.988):
             if not self._is_connecting and not self._is_connected:
-                # Disconnecting state: the solid ring breaks open into two decaying arcs
-                # that carry forward clockwise momentum, shrink, and fade out as the inner
-                # core fills back in.
-                ring_alpha = int(p * 255)
-                if ring_alpha > 0:
-                    sparkle = self._blend_color(self._color_accent, QColor(255, 255, 255), (1.0 - p) * 0.3)
-                    stroke_color = QColor(sparkle.red(), sparkle.green(), sparkle.blue(), min(255, ring_alpha))
-                    ring_pen = QPen(stroke_color, stroke_width)
-                    ring_pen.setCapStyle(Qt.RoundCap)
-                    painter.setPen(ring_pen)
-                    painter.setBrush(Qt.NoBrush)
-
-                    rot_deg, arc_len = self._disconnect_ring_frame(p)
-                    painter.drawArc(ring_rect, int(rot_deg * 16), int(arc_len * 16))
-                    painter.drawArc(ring_rect, int((rot_deg + 180.0) * 16), int(arc_len * 16))
-            elif p >= 0.988 and not self._is_connecting:
-                # Completed solid ring
-                ring_pen = QPen(self._color_accent, stroke_width)
-                ring_pen.setCapStyle(Qt.RoundCap)
-                painter.setPen(ring_pen)
-                painter.setBrush(Qt.NoBrush)
-                painter.drawEllipse(QPointF(cx, cy), radius, radius)
+                arc_alpha = int(p * 220)
+                rot_deg, arc_len = self._disconnect_ring_frame(p)
+            elif self._is_connecting:
+                arc_alpha = 235
+                rot_deg, arc_len = self._connecting_m3_arc()
             else:
-                # Spinning / settling arc lines that transition from white to accent
+                arc_alpha = int((1.0 - max(0.0, (p - 0.65) / 0.35)) * 235)
+                rot_deg, arc_len = self._ring_frame(p)
+
+            if arc_alpha > 2:
                 stroke_color = self._blend_color(QColor(255, 255, 255), self._color_accent, p)
+                stroke_color.setAlpha(min(255, arc_alpha))
                 ring_pen = QPen(stroke_color, stroke_width)
                 ring_pen.setCapStyle(Qt.RoundCap)
                 painter.setPen(ring_pen)
                 painter.setBrush(Qt.NoBrush)
+                painter.drawArc(ring_rect, int(rot_deg * 16), int(-arc_len * 16))
 
-                # Rotation angle
-                if self._is_connecting:
-                    rot_deg = self._spin_angle
-                    arc_len = 115.0
-                else:
-                    rot_deg, arc_len = self._ring_frame(p)
-
-                # Draw two complementary rotating arcs (Qt uses 1/16th of a degree)
-                painter.drawArc(ring_rect, int(rot_deg * 16), int(arc_len * 16))
-                painter.drawArc(ring_rect, int((rot_deg + 180.0) * 16), int(arc_len * 16))
-
-        # 3. Draw Center Power Icon (I/O Symbol)
-        self._draw_power_icon(painter, cx, cy, radius, p)
+        # 4. Draw Center Power Icon (I/O Symbol)
+        self._draw_power_icon(painter, cx, cy, inner_r, p)
 
     def _draw_power_icon(self, painter: QPainter, cx: float, cy: float, radius: float, progress: float):
         icon_stroke = 3.8
-        icon_radius = 24.0
+        icon_radius = 22.0
 
-        cur_color = self._blend_color(self._color_on_accent, self._color_accent, progress)
+        cur_color = self._blend_color(self._color_on_accent, self._color_on_container, progress)
         icon_pen = QPen(cur_color, icon_stroke)
         icon_pen.setCapStyle(Qt.RoundCap)
         painter.setPen(icon_pen)

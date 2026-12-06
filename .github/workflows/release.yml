@@ -79,31 +79,6 @@ jobs:
           Remove-Item singbox.zip, wintun.zip, xray.zip -Force -ErrorAction SilentlyContinue
           Remove-Item temp_sb, temp_wintun, temp_xray -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Compile with Nuitka (Native C++)
-        shell: pwsh
-        run: |
-          python -m nuitka `
-            --standalone `
-            --assume-yes-for-downloads `
-            --enable-plugin=pyside6 `
-            --noinclude-pytest-mode=nofollow `
-            --noinclude-unittest-mode=nofollow `
-            --noinclude-qt-plugins=qml,accessible `
-            --nofollow-import-to=PySide6.QtWebEngine,PySide6.QtQml,PySide6.QtQuick,PySide6.QtSql,PySide6.QtMultimedia,unittest,pydoc,tkinter `
-            --windows-console-mode=disable `
-            --windows-icon-from-ico=icon.ico `
-            --output-dir=dist `
-            --output-filename=Socksicle.exe `
-            --include-data-dir=assets=assets `
-            --include-data-files=icon.svg=icon.svg `
-            --include-data-files=icon.ico=icon.ico `
-            --include-data-files=pyproject.toml=pyproject.toml `
-            main.py
-
-          if (Test-Path "dist/main.dist") {
-            Move-Item -Path "dist/main.dist" -Destination "dist/Socksicle.dist" -Force
-          }
-
       - name: Resolve Version
         id: get_version
         shell: pwsh
@@ -123,28 +98,212 @@ jobs:
           }
           Write-Host "Resolved application version: $ver"
           "VERSION=$ver" >> $env:GITHUB_ENV
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+          # Sync pyproject.toml before compilation so Nuitka bundles the resolved version
+          $content = Get-Content -Raw -Path "pyproject.toml"
+          $content = [regex]::Replace($content, 'version\s*=\s*"[^"]+"', "version = `"$ver`"")
+          Set-Content -Path "pyproject.toml" -Value $content -Encoding utf8
+
+      - name: Compile with Nuitka (Modular C++ / Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/modules, dist/build_src | Out-Null
+
+          # Copy main.py as socksicle_core.py so Nuitka exports PyInit_socksicle_core
+          Copy-Item -Path "main.py" -Destination "dist/build_src/socksicle_core.py" -Force
+
+          # Thin standalone host launcher that loads the three external .pyd modules
+          "import socksicle_core`n`nif __name__ == '__main__':`n    socksicle_core.main()" | Set-Content -Path "dist/build_src/Socksicle.py" -Encoding utf8
+
+          # 1. Compile utils package -> utils.<abi>.pyd
+          python -m nuitka `
+            --module utils `
+            --include-package=utils `
+            --assume-yes-for-downloads `
+            --noinclude-pytest-mode=nofollow `
+            --noinclude-unittest-mode=nofollow `
+            --nofollow-import-to=PySide6,shiboken6,cryptography,qrcode,PIL,socks,ui,unittest,pydoc,tkinter `
+            --output-dir=dist/modules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Compile ui package -> ui.<abi>.pyd
+          python -m nuitka `
+            --module ui `
+            --include-package=ui `
+            --assume-yes-for-downloads `
+            --noinclude-pytest-mode=nofollow `
+            --noinclude-unittest-mode=nofollow `
+            --nofollow-import-to=PySide6,shiboken6,cryptography,qrcode,PIL,socks,utils,unittest,pydoc,tkinter `
+            --output-dir=dist/modules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 3. Compile main.py -> socksicle_core.<abi>.pyd
+          python -m nuitka `
+            --module dist/build_src/socksicle_core.py `
+            --assume-yes-for-downloads `
+            --noinclude-pytest-mode=nofollow `
+            --noinclude-unittest-mode=nofollow `
+            --nofollow-import-to=PySide6,shiboken6,cryptography,qrcode,PIL,socks,ui,utils,unittest,pydoc,tkinter `
+            --output-dir=dist/modules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Remove any stale standalone output before compiling
+          if (Test-Path "dist/Socksicle.dist") { Remove-Item -Recurse -Force "dist/Socksicle.dist" }
+          if (Test-Path "dist/Socksicle.build") { Remove-Item -Recurse -Force "dist/Socksicle.build" }
+
+          # 4. Compile standalone host runtime -> Socksicle.exe + shared dependencies
+          python -m nuitka `
+            --standalone `
+            --assume-yes-for-downloads `
+            --enable-plugin=pyside6 `
+            --noinclude-pytest-mode=nofollow `
+            --noinclude-unittest-mode=nofollow `
+            --noinclude-qt-plugins=qml,accessible `
+            --nofollow-import-to=socksicle_core,ui,utils,PySide6.QtWebEngine,PySide6.QtQml,PySide6.QtQuick,PySide6.QtSql,PySide6.QtMultimedia,unittest,pydoc,tkinter `
+            --include-module=PySide6.QtCore `
+            --include-module=PySide6.QtGui `
+            --include-module=PySide6.QtWidgets `
+            --include-module=PySide6.QtSvg `
+            --include-module=PySide6.QtNetwork `
+            --include-package=cryptography `
+            --include-package=qrcode `
+            --include-package=PIL `
+            --include-module=socks `
+            --include-module=argparse `
+            --include-package=asyncio `
+            --include-module=atexit `
+            --include-module=base64 `
+            --include-module=binascii `
+            --include-package=collections `
+            --include-package=concurrent `
+            --include-package=ctypes `
+            --include-module=dataclasses `
+            --include-module=datetime `
+            --include-module=enum `
+            --include-module=functools `
+            --include-module=getpass `
+            --include-module=hashlib `
+            --include-package=html `
+            --include-package=http `
+            --include-package=importlib `
+            --include-module=ipaddress `
+            --include-package=json `
+            --include-package=logging `
+            --include-module=math `
+            --include-module=os `
+            --include-module=pathlib `
+            --include-module=platform `
+            --include-module=random `
+            --include-module=re `
+            --include-module=secrets `
+            --include-module=shlex `
+            --include-module=shutil `
+            --include-module=signal `
+            --include-module=socket `
+            --include-module=ssl `
+            --include-module=statistics `
+            --include-module=struct `
+            --include-module=subprocess `
+            --include-module=tempfile `
+            --include-module=threading `
+            --include-module=time `
+            --include-module=traceback `
+            --include-module=typing `
+            --include-package=urllib `
+            --include-module=uuid `
+            --include-module=weakref `
+            --include-module=webbrowser `
+            --include-module=winreg `
+            --windows-console-mode=disable `
+            --windows-icon-from-ico=icon.ico `
+            --output-dir=dist `
+            --output-filename=Socksicle.exe `
+            --include-data-dir=assets=assets `
+            --include-data-dir=data=data `
+            --include-data-files=icon.svg=icon.svg `
+            --include-data-files=icon.ico=icon.ico `
+            --include-data-files=pyproject.toml=pyproject.toml `
+            dist/build_src/Socksicle.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Nuitka names the output folder after the script basename (Socksicle.dist)
+          if (-not (Test-Path "dist/Socksicle.dist") -and (Test-Path "dist/main.dist")) {
+            Move-Item -Path "dist/main.dist" -Destination "dist/Socksicle.dist" -Force
+          }
+
+          # Place the three compiled .pyd packages alongside Socksicle.exe
+          Copy-Item -Path "dist/modules/*.pyd" -Destination "dist/Socksicle.dist/" -Force
+
+          # Verify all modular .pyd files are present and can be loaded by Socksicle.exe
+          $expectedPyds = @("socksicle_core", "ui", "utils")
+          foreach ($mod in $expectedPyds) {
+            $found = Get-ChildItem -Path "dist/Socksicle.dist" -Filter "$mod*.pyd"
+            if (-not $found) {
+              throw "Missing compiled .pyd module for '$mod' in dist/Socksicle.dist"
+            }
+            Write-Host "Verified module: $($found.Name) ($([math]::Round($found.Length / 1KB, 1)) KB)"
+          }
+          & ".\dist\Socksicle.dist\Socksicle.exe" --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "Modular Socksicle.exe --help smoke check failed with exit code $LASTEXITCODE"
+          }
 
       - name: Package Windows Distributions
         shell: pwsh
         run: |
+          function Package-PortableZip($sourceDir, $zipName) {
+            $stageDir = "dist/stage/Socksicle"
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            Copy-Item -Path "$sourceDir/*" -Destination $stageDir -Recurse -Force
+            Compress-Archive -Path "dist/stage/Socksicle" -DestinationPath $zipName -Force
+            Remove-Item -Recurse -Force "dist/stage"
+          }
+
           # 1. Coreless variant (no cores bundled)
           New-Item -ItemType Directory -Force -Path dist/variants/coreless
           Copy-Item -Path "dist/Socksicle.dist/*" -Destination "dist/variants/coreless" -Recurse -Force
-          Compress-Archive -Path dist/variants/coreless/* -DestinationPath "Socksicle-$env:VERSION-Windows-Portable-Coreless-x64.zip"
+          Package-PortableZip "dist/variants/coreless" "Socksicle-$env:VERSION-Windows-Portable-Coreless-x64.zip"
 
-          # 2. Default variant (sing-box + wintun)
-          New-Item -ItemType Directory -Force -Path dist/variants/default/bin/singbox
-          Copy-Item -Path "dist/Socksicle.dist/*" -Destination "dist/variants/default" -Recurse -Force
-          Copy-Item -Path "temp_cores/singbox/*" -Destination "dist/variants/default/bin/singbox" -Recurse -Force
-          Compress-Archive -Path dist/variants/default/* -DestinationPath "Socksicle-$env:VERSION-Windows-Portable-x64.zip"
+          # 2. Standard variant (sing-box + wintun + xray)
+          New-Item -ItemType Directory -Force -Path dist/variants/standard/bin/singbox
+          New-Item -ItemType Directory -Force -Path dist/variants/standard/bin/xray
+          Copy-Item -Path "dist/Socksicle.dist/*" -Destination "dist/variants/standard" -Recurse -Force
+          Copy-Item -Path "temp_cores/singbox/*" -Destination "dist/variants/standard/bin/singbox" -Recurse -Force
+          Copy-Item -Path "temp_cores/xray/*" -Destination "dist/variants/standard/bin/xray" -Recurse -Force
+          Package-PortableZip "dist/variants/standard" "Socksicle-$env:VERSION-Windows-Portable-x64.zip"
 
-          # 3. With-Xray variant (sing-box + wintun + xray)
-          New-Item -ItemType Directory -Force -Path dist/variants/with-xray/bin/singbox
-          New-Item -ItemType Directory -Force -Path dist/variants/with-xray/bin/xray
-          Copy-Item -Path "dist/Socksicle.dist/*" -Destination "dist/variants/with-xray" -Recurse -Force
-          Copy-Item -Path "temp_cores/singbox/*" -Destination "dist/variants/with-xray/bin/singbox" -Recurse -Force
-          Copy-Item -Path "temp_cores/xray/*" -Destination "dist/variants/with-xray/bin/xray" -Recurse -Force
-          Compress-Archive -Path dist/variants/with-xray/* -DestinationPath "Socksicle-$env:VERSION-Windows-Portable-With-Xray-x64.zip"
+          # 3. Without-Xray variant (sing-box + wintun)
+          New-Item -ItemType Directory -Force -Path dist/variants/without-xray/bin/singbox
+          Copy-Item -Path "dist/Socksicle.dist/*" -Destination "dist/variants/without-xray" -Recurse -Force
+          Copy-Item -Path "temp_cores/singbox/*" -Destination "dist/variants/without-xray/bin/singbox" -Recurse -Force
+          Package-PortableZip "dist/variants/without-xray" "Socksicle-$env:VERSION-Windows-Portable-Without-Xray-x64.zip"
+
+          # 4. Delta update bundle (modular .pyd packages + resources + SHA-256 manifest)
+          $deltaDir = "dist/variants/delta"
+          New-Item -ItemType Directory -Force -Path $deltaDir | Out-Null
+          Copy-Item -Path "dist/modules/*.pyd" -Destination $deltaDir -Force
+          Copy-Item -Path "pyproject.toml" -Destination $deltaDir -Force
+          Copy-Item -Path "assets" -Destination "$deltaDir/assets" -Recurse -Force
+          Copy-Item -Path "data" -Destination "$deltaDir/data" -Recurse -Force
+
+          $manifestEntries = @()
+          foreach ($file in Get-ChildItem -Path $deltaDir -Recurse -File) {
+            $relPath = $file.FullName.Substring((Resolve-Path $deltaDir).Path.Length + 1).Replace('\', '/')
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $manifestEntries += [ordered]@{
+              path   = $relPath
+              size   = $file.Length
+              sha256 = $hash
+            }
+          }
+          $manifest = [ordered]@{
+            version = $env:VERSION
+            files   = $manifestEntries
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "delta-manifest.json" -Encoding utf8
+          Copy-Item -Path "delta-manifest.json" -Destination "$deltaDir/delta-manifest.json" -Force
+          Compress-Archive -Path "$deltaDir/*" -DestinationPath "Socksicle-$env:VERSION-Windows-Delta-x64.zip" -Force
 
       - name: Install Inno Setup
         shell: pwsh
@@ -154,18 +313,18 @@ jobs:
       - name: Build Installers (Inno Setup)
         shell: pwsh
         run: |
-          # Default installer (sing-box)
+          # Standard installer (sing-box + xray)
           & "C:\Program Files (x86)\Inno Setup 6\iscc.exe" `
             /DMyAppVersion="$env:VERSION" `
-            /DMySourceDir="..\..\dist\variants\default" `
+            /DMySourceDir="..\..\dist\variants\standard" `
             /DOutputBaseFilename="Socksicle-Setup-$env:VERSION-x64" `
             packaging/windows/installer.iss
 
-          # Full installer with Xray (sing-box + xray)
+          # Without-Xray installer (sing-box only)
           & "C:\Program Files (x86)\Inno Setup 6\iscc.exe" `
             /DMyAppVersion="$env:VERSION" `
-            /DMySourceDir="..\..\dist\variants\with-xray" `
-            /DOutputBaseFilename="Socksicle-Setup-$env:VERSION-With-Xray-x64" `
+            /DMySourceDir="..\..\dist\variants\without-xray" `
+            /DOutputBaseFilename="Socksicle-Setup-$env:VERSION-Without-Xray-x64" `
             packaging/windows/installer.iss
 
       - name: Upload Artifacts to GitHub Action Run
@@ -175,14 +334,19 @@ jobs:
           path: |
             dist-installer/*.exe
             Socksicle-*-Windows-Portable-*.zip
+            Socksicle-*-Windows-Delta-*.zip
+            delta-manifest.json
 
       - name: Publish Windows Artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist-installer/*.exe
             Socksicle-*-Windows-Portable-*.zip
+            Socksicle-*-Windows-Delta-*.zip
+            delta-manifest.json
 
   build-linux:
     name: Build Linux (AppImage)
@@ -256,6 +420,15 @@ jobs:
           fi
           echo "Resolved version: $VER"
           echo "VERSION=$VER" >> $GITHUB_ENV
+          python -c '
+          import re, sys
+          ver = sys.argv[1]
+          with open("pyproject.toml", "r", encoding="utf-8") as f:
+              c = f.read()
+          c = re.sub(r"version\s*=\s*[\x22\x27][^\x22\x27]+[\x22\x27]", f"version = \"{ver}\"", c, count=1)
+          with open("pyproject.toml", "w", encoding="utf-8") as f:
+              f.write(c)
+          ' "$VER"
 
       - name: Compile with Nuitka (Native C++)
         run: |
@@ -267,9 +440,12 @@ jobs:
             --noinclude-unittest-mode=nofollow \
             --noinclude-qt-plugins=qml,accessible \
             --nofollow-import-to=PySide6.QtWebEngine,PySide6.QtQml,PySide6.QtQuick,PySide6.QtSql,PySide6.QtMultimedia,unittest,pydoc,tkinter \
+            --include-package=cryptography \
+            --include-package=qrcode \
             --output-dir=dist \
             --output-filename=socksicle \
             --include-data-dir=assets=assets \
+            --include-data-dir=data=data \
             --include-data-files=icon.svg=icon.svg \
             --include-data-files=pyproject.toml=pyproject.toml \
             main.py
@@ -285,6 +461,21 @@ jobs:
           ./appimagetool-x86_64.AppImage --appimage-extract
           rm -f appimagetool-x86_64.AppImage
 
+          # Render a 256x256 PNG from icon.svg once for .DirIcon (appimagetool requires PNG)
+          QT_QPA_PLATFORM=offscreen python -c '
+          from PySide6.QtCore import Qt
+          from PySide6.QtGui import QGuiApplication, QImage, QPainter
+          from PySide6.QtSvg import QSvgRenderer
+          app = QGuiApplication([])
+          renderer = QSvgRenderer("icon.svg")
+          img = QImage(256, 256, QImage.Format.Format_ARGB32)
+          img.fill(Qt.GlobalColor.transparent)
+          painter = QPainter(img)
+          renderer.render(painter)
+          painter.end()
+          img.save("socksicle-256.png", "PNG")
+          '
+
           build_variant() {
             local variant_name="$1"
             local appimage_file="$2"
@@ -296,7 +487,9 @@ jobs:
             rm -rf AppDir
             mkdir -p AppDir/usr/bin
             mkdir -p AppDir/usr/share/applications
+            mkdir -p AppDir/usr/share/metainfo
             mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
+            mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
 
             # Base application files
             cp -r dist/Socksicle.dist/* AppDir/usr/bin/
@@ -315,16 +508,37 @@ jobs:
             fi
 
             # AppRun entrypoint
-            printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/socksicle" "$@"\n' > AppDir/AppRun
+            printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexport APPDIR="$HERE"\nexport PATH="$HERE/usr/bin:$HERE/usr/bin/bin/singbox:$HERE/usr/bin/bin/xray:$PATH"\nexec "$HERE/usr/bin/socksicle" "$@"\n' > AppDir/AppRun
             chmod +x AppDir/AppRun
+            cp socksicle-256.png AppDir/.DirIcon
 
             # Desktop entry
             printf '[Desktop Entry]\nName=Socksicle\nExec=socksicle\nIcon=socksicle\nType=Application\nCategories=Network;Security;X-Proxy;\nComment=Cross-platform proxy client with Material 3 UI\nTerminal=false\n' > AppDir/socksicle.desktop
             cp AppDir/socksicle.desktop AppDir/usr/share/applications/socksicle.desktop
 
+            # AppStream metadata
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="UTF-8"?>' \
+              '<component type="desktop-application">' \
+              '  <id>socksicle.desktop</id>' \
+              '  <metadata_license>MIT</metadata_license>' \
+              '  <project_license>MIT</project_license>' \
+              '  <name>Socksicle</name>' \
+              '  <summary>Multi-protocol proxy client with a clean Material Design GUI</summary>' \
+              '  <description>' \
+              '    <p>Socksicle is a cross-platform proxy client supporting Shadowsocks, VLESS, VMess, Hysteria 2, and AnyTLS with sing-box and Xray cores.</p>' \
+              '  </description>' \
+              '  <launchable type="desktop-id">socksicle.desktop</launchable>' \
+              '  <url type="homepage">https://github.com/socksicle/desktop</url>' \
+              '  <provides>' \
+              '    <binary>socksicle</binary>' \
+              '  </provides>' \
+              '</component>' > AppDir/usr/share/metainfo/socksicle.appdata.xml
+
             # Icons
             cp icon.svg AppDir/socksicle.svg
             cp icon.svg AppDir/usr/share/icons/hicolor/scalable/apps/socksicle.svg
+            cp socksicle-256.png AppDir/usr/share/icons/hicolor/256x256/apps/socksicle.png
 
             # 1. Package tar.xz
             rm -rf tar_stage
@@ -339,16 +553,20 @@ jobs:
             ARCH=x86_64 ./squashfs-root/AppRun AppDir "$appimage_file"
           }
 
-          # 1. Default (with sing-box)
-          build_variant "default" "Socksicle-${VERSION}-x86_64.AppImage" "Socksicle-${VERSION}-Linux-x86_64.tar.xz" 1 0
+          # 1. Standard (sing-box + xray)
+          build_variant "standard" "Socksicle-${VERSION}-x86_64.AppImage" "Socksicle-${VERSION}-Linux-x86_64.tar.xz" 1 1
 
-          # 2. With Xray (sing-box + xray)
-          build_variant "with-xray" "Socksicle-${VERSION}-With-Xray-x86_64.AppImage" "Socksicle-${VERSION}-Linux-With-Xray-x86_64.tar.xz" 1 1
+          # 2. Without-Xray (sing-box only)
+          build_variant "without-xray" "Socksicle-${VERSION}-Without-Xray-x86_64.AppImage" "Socksicle-${VERSION}-Linux-Without-Xray-x86_64.tar.xz" 1 0
 
           # 3. Coreless (no cores)
           build_variant "coreless" "Socksicle-${VERSION}-Coreless-x86_64.AppImage" "Socksicle-${VERSION}-Linux-Coreless-x86_64.tar.xz" 0 0
 
-          rm -rf squashfs-root AppDir temp_cores
+          rm -rf squashfs-root AppDir temp_cores socksicle-256.png
+
+      - name: Generate Checksums
+        run: |
+          sha256sum Socksicle-*.AppImage Socksicle-*.tar.xz > SHA256SUMS
 
       - name: Upload Artifacts to GitHub Action Run
         uses: actions/upload-artifact@v7
@@ -357,11 +575,14 @@ jobs:
           path: |
             Socksicle-*.AppImage
             Socksicle-*.tar.xz
+            SHA256SUMS
 
       - name: Publish Linux Artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             Socksicle-*.AppImage
             Socksicle-*.tar.xz
+            SHA256SUMS

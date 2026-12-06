@@ -9,7 +9,7 @@ HTTP User-Agent header and must never be translated.
 """
 
 from utils.engines.singbox_config import MUX_PROTOCOLS
-from utils.platform_utils import get_socksicle_user_agent
+from utils.subscription_store import USER_AGENT_PRESETS
 
 THEME_SWATCHES: list[tuple[str, str, str, bool]] = [
     ("dynamic", "opt.theme.dynamic", "#E2703C", True),
@@ -23,14 +23,6 @@ THEME_SWATCHES: list[tuple[str, str, str, bool]] = [
 THEME_SPEC_OPTIONS: list[tuple[str, str]] = [
     ("2021", "opt.theme_spec.2021"),
     ("2025", "opt.theme_spec.2025"),
-]
-
-ENGINE_IDS = ("auto", "sing-box", "xray")
-ENGINE_FALLBACK = "auto"
-ENGINE_OPTIONS: list[tuple[str, str]] = [
-    ("auto", "opt.engine.auto"),
-    ("sing-box", "opt.engine.singbox"),
-    ("xray", "opt.engine.xray"),
 ]
 
 MUX_OPTIONS: list[tuple[str, str]] = [
@@ -55,21 +47,26 @@ DNS_PRESET_URLS: dict[str, str] = {
 }
 
 USER_AGENT_OPTIONS: list[tuple[str, str]] = [
-    ("socksicle", get_socksicle_user_agent()),
-    ("sing-box", "sing-box/1.14.3"),
-    ("mihomo", "Mihomo/1.19.32"),
-    ("clash_verge", "ClashVerge/2.5.8"),
-    ("hiddify", "Hiddify/4.1.1"),
-    ("v2rayn", "v2rayN/7.25.6"),
-    ("flclash", "FlClash/0.9.1"),
-    ("karing", "karing/1.2.26"),
-    ("nekobox", "NekoBox/4.0.1"),
-    ("nekoray", "NekoRay/4.0.1"),
-    ("mihomo_party", "MihomoParty/1.5.0"),
-    ("v2rayng", "v2rayNG/2.3.11"),
-    ("happ", "Happ/4.6.0"),
-    ("clash", "Clash.Meta"),
-    ("shadowrocket", "Shadowrocket/2.2.0"),
+    ("socksicle", USER_AGENT_PRESETS["socksicle"]),
+    ("sing-box", USER_AGENT_PRESETS["sing-box"]),
+    ("mihomo", USER_AGENT_PRESETS["mihomo"]),
+    ("clash_verge", USER_AGENT_PRESETS["clash_verge"]),
+    ("hiddify", USER_AGENT_PRESETS["hiddify"]),
+    ("v2rayn", USER_AGENT_PRESETS["v2rayn"]),
+    ("flclash", USER_AGENT_PRESETS["flclash"]),
+    ("karing", USER_AGENT_PRESETS["karing"]),
+    ("nekobox", USER_AGENT_PRESETS["nekobox"]),
+    ("nekoray", USER_AGENT_PRESETS["nekoray"]),
+    ("mihomo_party", USER_AGENT_PRESETS["mihomo_party"]),
+    ("v2rayng", USER_AGENT_PRESETS["v2rayng"]),
+    ("happ", USER_AGENT_PRESETS["happ"]),
+    ("clash", USER_AGENT_PRESETS["clash"]),
+    ("shadowrocket", USER_AGENT_PRESETS["shadowrocket"]),
+    ("incy", USER_AGENT_PRESETS["incy"]),
+    ("curl", USER_AGENT_PRESETS["curl"]),
+    ("shadowsocks", USER_AGENT_PRESETS["shadowsocks"]),
+    ("chrome", USER_AGENT_PRESETS["chrome"]),
+    ("firefox", USER_AGENT_PRESETS["firefox"]),
 ]
 
 PING_METHOD_OPTIONS: list[tuple[str, str, str]] = [
@@ -102,5 +99,13 @@ AUTO_UPDATE_INTERVAL_OPTIONS: list[tuple[float, str]] = [
 LANGUAGE_OPTIONS: list[tuple[str, str]] = [
     ("ru", "Русский"),
     ("en", "English"),
-    ("zh", "中文"),
+    ("zh", "简体中文"),
+]
+
+SERVER_SORT_OPTIONS: list[tuple[str, str]] = [
+    ("default", "opt.sort.default"),
+    ("ping", "opt.sort.ping"),
+    ("name", "opt.sort.name"),
+    ("protocol", "opt.sort.protocol"),
+    ("country", "opt.sort.country"),
 ]

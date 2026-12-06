@@ -6,12 +6,18 @@ in the 1.11-1.14 line.
 """
 import ipaddress
 import logging
+import socket
+import struct
 import sys
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from .. import linux_tun
+from ..lan_utils import DEFAULT_LAN_PORT
 from ..server_model import ProxyProtocol, server_identity
 from ..i18n import tr
+from .base import check_local_port
 from .singbox_outbounds import (
     _SINGBOX_OUTBOUND_BUILDERS,
     _build_singbox_hysteria2_outbound,
@@ -47,6 +53,8 @@ LAN_CIDRS = (
 )
 
 _DEFAULT_DNS_SERVER = "1.1.1.1"
+_DEFAULT_DIRECT_DNS_SERVER = "77.88.8.8"
+_TUN_DNS_NET = ipaddress.IPv4Network("172.19.0.0/30")
 _DNS_QUERY_PATH = "/dns-query"
 
 
@@ -140,7 +148,53 @@ def _build_singbox_dns_server(dns_target: str, tag: str = "remote-dns",
     return entry
 
 
-def _build_dns_servers(custom_dns=None) -> list[dict]:
+def _parse_resolv_conf_ipv4(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            try:
+                addr = ipaddress.IPv4Address(parts[1])
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_unspecified or addr in _TUN_DNS_NET:
+                continue
+            return str(addr)
+    return None
+
+
+def _default_gateway_ipv4(route_path: Path = Path("/proc/net/route")) -> str | None:
+    try:
+        lines = route_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    for line in lines[1:]:
+        cols = line.split()
+        if len(cols) >= 3 and cols[1] == "00000000" and cols[2] != "00000000":
+            try:
+                raw = int(cols[2], 16)
+                return socket.inet_ntoa(struct.pack("<I", raw))
+            except (ValueError, OSError):
+                continue
+    return None
+
+
+def _detect_linux_direct_dns() -> str:
+    """Pick the host's real upstream DNS or gateway, avoiding 127.0.0.53 and TUN DNS."""
+    for candidate in (Path("/run/systemd/resolve/resolv.conf"), Path("/etc/resolv.conf")):
+        found = _parse_resolv_conf_ipv4(candidate)
+        if found:
+            return found
+    return _default_gateway_ipv4() or _DEFAULT_DIRECT_DNS_SERVER
+
+
+def _build_dns_servers(custom_dns=None, tun_mode: bool = False) -> list[dict]:
     servers = []
     custom = (custom_dns or "").strip()
     if custom and custom.lower() != "default":
@@ -153,25 +207,36 @@ def _build_dns_servers(custom_dns=None) -> list[dict]:
             "path": _DNS_QUERY_PATH,
             "detour": "proxy",
         })
-    servers.append({
-        "tag": "local-dns",
-        "type": "local",
-        "detour": "direct",
-    })
+    if tun_mode and sys.platform.startswith("linux"):
+        # Avoid DNS loops when /etc/resolv.conf or systemd-resolved points at the TUN DNS (172.19.0.2),
+        # and prefer the local/router DNS since ISPs often block external UDP/53.
+        servers.append({
+            "tag": "local-dns",
+            "type": "udp",
+            "server": _detect_linux_direct_dns(),
+            "server_port": 53,
+            "detour": "direct",
+        })
+    else:
+        servers.append({
+            "tag": "local-dns",
+            "type": "local",
+            "detour": "direct",
+        })
     return servers
 
 
 def _build_node_outbound(server, hy2_insecure: bool, xray_port: int | None = None) -> dict:
     """Build one node outbound; the caller assigns the node tag."""
-    transport = (getattr(server, "transport", "tcp") or "tcp").strip().lower()
-    if transport in ("xhttp", "splithttp"):
+    from .common import needs_xray_bridge
+    if needs_xray_bridge(server):
         if xray_port:
             return {
                 "type": "socks",
                 "server": "127.0.0.1",
                 "server_port": int(xray_port),
             }
-        raise ValueError(f"sing-box does not support transport: {transport}")
+        raise ValueError("sing-box does not support this server natively; xray-bridge required")
     proto = getattr(server, "protocol", ProxyProtocol.SHADOWSOCKS)
     if proto == ProxyProtocol.HYSTERIA2:
         return _build_singbox_hysteria2_outbound(server, allow_insecure=hy2_insecure)
@@ -237,7 +302,6 @@ def _generate_config(
     tun_mode=False,
     custom_dns=None,
     hy2_insecure: bool = False,
-    block_udp: bool = False,
     available_servers: list | None = None,
     api_port: int | None = None,
     api_secret: str | None = None,
@@ -248,6 +312,13 @@ def _generate_config(
     mux_max_connections: int = MUX_MAX_CONNECTIONS_DEFAULT,
     xray_port: int | None = None,
     bypass_lan: bool = True,
+    bypass_torrents: bool = False,
+    routing_rules: list | None = None,
+    lan_enabled: bool = False,
+    lan_port: int = DEFAULT_LAN_PORT,
+    lan_auth_enabled: bool = False,
+    lan_username: str = "",
+    lan_password: str = "",
 ) -> dict:
     """Generate a sing-box 1.14 JSON config.
 
@@ -256,14 +327,14 @@ def _generate_config(
     tunnel or tearing down the TUN adapter.
     """
     mux_block = _build_mux_block(mux_enabled, mux_protocol, mux_max_connections)
-    active_transport = (getattr(server, "transport", "tcp") or "tcp").strip().lower()
-    active_is_xhttp = active_transport in ("xhttp", "splithttp")
+    from .common import needs_xray_bridge
+    active_needs_bridge = needs_xray_bridge(server)
 
-    if available_servers and not active_is_xhttp:
-        # Exclude xhttp/splithttp nodes so they do not clutter the Clash API selector
+    if available_servers and not active_needs_bridge:
+        # Exclude nodes requiring xray-bridge so they do not clutter the Clash API selector
         candidates = [
             s for s in available_servers
-            if (getattr(s, "transport", "tcp") or "tcp").strip().lower() not in ("xhttp", "splithttp")
+            if not needs_xray_bridge(s)
         ]
         active_id = server_identity(server)
         if not any(server_identity(s) == active_id for s in candidates):
@@ -311,18 +382,17 @@ def _generate_config(
         host = getattr(candidate, "host", "") or ""
         if not host:
             continue
-        c_transport = (getattr(candidate, "transport", "tcp") or "tcp").strip().lower()
-        is_xhttp = c_transport in ("xhttp", "splithttp")
+        is_bridge = needs_xray_bridge(candidate)
         try:
             ip = ipaddress.ip_address(host)
         except ValueError:
             server_domains.setdefault(host, None)
-            if tun_mode and is_xhttp:
+            if tun_mode and is_bridge:
                 blocked_domains.setdefault(host, None)
         else:
             cidr = f"{host}/32" if ip.version == 4 else f"{host}/128"
             server_ip_cidrs.setdefault(cidr, None)
-            if tun_mode and is_xhttp:
+            if tun_mode and is_bridge:
                 blocked_ip_cidrs.setdefault(cidr, None)
 
     if server_tag_map_out is not None:
@@ -361,18 +431,25 @@ def _generate_config(
         if sys.platform.startswith("linux"):
             # sdelay.txt architecture: nftables fast path and kernel-level
             # bypass pre-matching keep local/game traffic out of sing-box.
+            bypass_procs = ["xray", "xray.exe"] if xray_port else ()
             rules.extend(linux_tun.build_pre_match_rules(
+                bypass_processes=bypass_procs,
                 dns_hijack_inbound="tun-in", bypass_lan=bypass_lan))
         else:
             rules.append({"action": "sniff"})
             rules.append({"inbound": ["tun-in"], "protocol": "dns",
                           "action": "hijack-dns"})
     else:
-        # Sniff only DNS ports so DNS traffic through the mixed inbound is
-        # routed to the proxy even when block_udp rejects other UDP.
-        rules.append({"port": 53, "action": "sniff"})
+        if bypass_torrents:
+            rules.append({"action": "sniff"})
+        else:
+            # Sniff only DNS ports so DNS traffic through the mixed inbound is
+            # routed to the proxy.
+            rules.append({"port": 53, "action": "sniff"})
         rules.append({"protocol": "dns", "action": "route", "outbound": "proxy"})
     rules.append({"port": 123, "action": "route", "outbound": "direct"})
+    if tun_mode and xray_port:
+        rules.append({"process_name": ["xray", "xray.exe"], "action": "route", "outbound": "direct"})
     if blocked_ip_cidrs:
         rules.append({"ip_cidr": list(blocked_ip_cidrs), "action": "reject"})
     if blocked_domains:
@@ -385,8 +462,11 @@ def _generate_config(
         rules.append({"domain": unblocked_domains, "action": "route", "outbound": "direct"})
     if bypass_lan:
         rules.append({"ip_is_private": True, "action": "route", "outbound": "direct"})
-    if block_udp:
-        rules.append({"network": "udp", "action": "reject"})
+    if bypass_torrents:
+        rules.append({"protocol": "bittorrent", "action": "route", "outbound": "direct"})
+    if routing_rules:
+        from utils.routing_rules import build_singbox_rules
+        rules.extend(build_singbox_rules(routing_rules, tun_mode=tun_mode))
 
     inbounds: list[dict] = []
     if tun_mode:
@@ -421,11 +501,51 @@ def _generate_config(
         "listen": "127.0.0.1",
         "listen_port": int(local_port),
     })
+    if lan_enabled:
+        checked_lan_port = check_local_port(lan_port)
+        if checked_lan_port == int(local_port):
+            raise ValueError("LAN port must differ from local port")
+        lan_inbound: dict[str, Any] = {
+            "type": "mixed",
+            "tag": "lan-in",
+            "listen": "0.0.0.0",
+            "listen_port": checked_lan_port,
+        }
+        if lan_auth_enabled:
+            if not lan_username or not lan_password:
+                raise ValueError("LAN authentication requires both username and password")
+            lan_inbound["users"] = [{"username": lan_username, "password": lan_password}]
+        inbounds.append(lan_inbound)
+
+    dns_rules: list[dict] = []
+    if routing_rules:
+        from utils.routing_rules import RoutingRule, clean_rule_value, RULE_TYPE_DOMAIN, ACTION_DIRECT
+        direct_doms: list[str] = []
+        direct_sufs: list[str] = []
+        for r in routing_rules:
+            rule = r if isinstance(r, RoutingRule) else RoutingRule.from_dict(r)
+            if rule.enabled and rule.value and rule.target_type == RULE_TYPE_DOMAIN and rule.action == ACTION_DIRECT:
+                v = clean_rule_value(RULE_TYPE_DOMAIN, rule.value)
+                if v:
+                    if v.startswith("*."):
+                        direct_sufs.append(v[2:])
+                    else:
+                        direct_doms.append(v)
+                        direct_sufs.append(f".{v}")
+        if direct_doms or direct_sufs:
+            d_entry: dict[str, Any] = {"server": "local-dns"}
+            if direct_doms:
+                d_entry["domain"] = list(dict.fromkeys(direct_doms))
+            if direct_sufs:
+                d_entry["domain_suffix"] = list(dict.fromkeys(direct_sufs))
+            dns_rules.append(d_entry)
 
     dns: dict = {
-        "servers": _build_dns_servers(custom_dns),
+        "servers": _build_dns_servers(custom_dns, tun_mode=tun_mode),
         "strategy": "prefer_ipv4",
     }
+    if dns_rules:
+        dns["rules"] = dns_rules
     if tun_mode:
         dns["reverse_mapping"] = True
 

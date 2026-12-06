@@ -1,6 +1,5 @@
 """Edit subscription dialog (name, icon, URL, expiry, traffic)."""
 
-import random
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QFrame, QGridLayout, QApplication, QGraphicsOpacityEffect,
@@ -16,17 +15,8 @@ from ui.wavy_progress_bar import WavyLinearProgressBar
 from ui.toggle_switch import AnimatedToggleSwitch
 from utils.window_utils import configure_window, find_overlay_target
 from utils.locale import format_days_remaining
-from utils.icons import icon, set_label_icon
+from utils.icons import SUB_ICON_NAMES, icon, resolve_group_icon, set_label_icon
 from utils.i18n import tr
-
-ALL_EMOJI_POOL = [
-    "🌐", "🚀", "🛡", "⚡", "☁", "🖥", "🔒", "⭐", "🧭", "❄",
-    "🎯", "💎", "🔥", "🪐", "🛰", "🦊", "🐱", "🐲", "👾", "🤖",
-    "🔮", "🔑", "👑", "🗡", "⚔", "🎲", "🛸", "🌍", "🌎", "🌏",
-    "🗽", "🗼", "🏰", "🌋", "🏖", "🏝", "🌊", "🌪", "🌈", "☀",
-    "🌙", "🌟", "💫", "✨", "💥", "🕶", "🎩", "🦄", "🦅", "🦉",
-    "🐺", "🦁", "🐯", "🐼", "🐸", "🐙", "🦑", "🐬", "🐳", "🦈"
-]
 
 
 class EditSubscriptionDialog(QDialog):
@@ -40,7 +30,7 @@ class EditSubscriptionDialog(QDialog):
         self.sub = sub_dict
         self.manager = sub_manager
         self.theme = theme
-        self.selected_icon = sub_dict.get("icon_emoji", "🌐")
+        self.selected_icon = resolve_group_icon(sub_dict.get("icon_emoji", "sub_public"))
         self.deleted = False
         self._dialog_progress = 0.0
         self._scrim_opacity = 0.0
@@ -102,21 +92,22 @@ class EditSubscriptionDialog(QDialog):
         row = QHBoxLayout()
         row.setSpacing(10)
 
-        self.btn_icon = QPushButton(self.selected_icon)
+        self.btn_icon = QPushButton()
         self.btn_icon.setFixedSize(48, 48)
+        self.btn_icon.setIconSize(QSize(24, 24))
         self.btn_icon.setCursor(Qt.PointingHandCursor)
         self.btn_icon.setToolTip(tr("sub.icon_tooltip"))
         self.btn_icon.setStyleSheet(f"""
             QPushButton {{
                 background-color: {surface_high};
                 border-radius: 14px;
-                font-size: 22px;
                 border: 1px solid rgba(255, 255, 255, 0.15);
             }}
             QPushButton:hover {{
                 background-color: rgba(255, 255, 255, 0.12);
             }}
         """)
+        self._update_btn_icon()
         self.btn_icon.clicked.connect(self._open_icon_picker)
         row.addWidget(self.btn_icon)
 
@@ -482,7 +473,7 @@ class EditSubscriptionDialog(QDialog):
             if self._target_parent:
                 try:
                     self._target_parent.removeEventFilter(self)
-                except Exception:
+                except (RuntimeError, AttributeError):
                     pass
             self.hide()
             if self._loop and self._loop.isRunning():
@@ -534,6 +525,14 @@ class EditSubscriptionDialog(QDialog):
             self._loop.quit()
         super().hideEvent(event)
 
+    def _update_btn_icon(self):
+        accent_hex = getattr(self.theme, "primary", "#D0BCFF")
+        resolved = resolve_group_icon(self.selected_icon)
+        ic = icon(resolved, accent_hex, 24)
+        if ic is not None:
+            self.btn_icon.setIcon(ic)
+            self.btn_icon.setText("")
+
     def _open_icon_picker(self):
         dlg = QDialog(self)
         if self._is_overlay:
@@ -557,23 +556,32 @@ class EditSubscriptionDialog(QDialog):
         grid = QGridLayout()
         grid.setSpacing(8)
 
-        emojis = random.sample(ALL_EMOJI_POOL, 15)
-        for i, em in enumerate(emojis):
-            btn = QPushButton(em)
+        accent_hex = getattr(self.theme, "primary", "#D0BCFF")
+        text_hex = getattr(self.theme, "on_surface", "#E6E0E9")
+        current_icon = resolve_group_icon(self.selected_icon)
+
+        for i, name in enumerate(SUB_ICON_NAMES):
+            is_selected = name == current_icon
+            btn = QPushButton()
             btn.setFixedSize(48, 48)
+            btn.setIconSize(QSize(24, 24))
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(255, 255, 255, 0.08);
+            ic = icon(name, accent_hex if is_selected else text_hex, 24)
+            if ic is not None:
+                btn.setIcon(ic)
+            border_rule = f"1.5px solid {accent_hex}" if is_selected else "none"
+            bg_rule = "rgba(255, 255, 255, 0.14)" if is_selected else "rgba(255, 255, 255, 0.08)"
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {bg_rule};
                     border-radius: 12px;
-                    font-size: 24px;
-                    border: none;
-                }
-                QPushButton:hover {
+                    border: {border_rule};
+                }}
+                QPushButton:hover {{
                     background-color: rgba(255, 255, 255, 0.18);
-                }
+                }}
             """)
-            btn.clicked.connect(lambda _, e=em: self._select_icon(e, dlg))
+            btn.clicked.connect(lambda _, n=name: self._select_icon(n, dlg))
             grid.addWidget(btn, i // 5, i % 5)
 
         d_lay.addLayout(grid)
@@ -588,9 +596,9 @@ class EditSubscriptionDialog(QDialog):
         o_lay.addWidget(box)
         dlg.exec()
 
-    def _select_icon(self, emoji: str, dlg: QDialog):
-        self.selected_icon = emoji
-        self.btn_icon.setText(emoji)
+    def _select_icon(self, icon_name: str, dlg: QDialog):
+        self.selected_icon = icon_name
+        self._update_btn_icon()
         dlg.accept()
 
     def _open_external_url(self, raw_url: str):

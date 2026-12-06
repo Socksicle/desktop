@@ -83,38 +83,42 @@ class EngineRegistryAndLookupTest(unittest.TestCase):
 
 class ResolveEngineRoutingTest(unittest.TestCase):
 
-    def test_exclusive_protocols_and_transports(self):
-        # Singbox exclusive protocols
-        for proto in (ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN):
-            srv = Server(protocol=proto)
-            self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto"}), EngineType.SINGBOX)
-            self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "xray"}), EngineType.SINGBOX)
+    def test_primary_singbox_with_auto_bridge(self):
+        # With sing-box usable, sing-box is always the resolved engine
+        with mock.patch("utils.engines.engine_manager.check_engine",
+                        side_effect=lambda et: CheckResult(True, "") if et == EngineType.SINGBOX else CheckResult(True, "")):
+            # Regular protocols
+            for proto in (ProxyProtocol.HYSTERIA2, ProxyProtocol.TUIC, ProxyProtocol.TROJAN, ProxyProtocol.VLESS):
+                srv = Server(protocol=proto)
+                self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto"}), EngineType.SINGBOX)
+                self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "xray"}), EngineType.SINGBOX)
 
-        # Xray exclusive transports
-        for tr in ("xhttp", "splithttp", "kcp"):
-            srv = Server(protocol=ProxyProtocol.VLESS, transport=tr)
-            self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto"}), EngineType.XRAY)
-            self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "sing-box"}), EngineType.XRAY)
+            # Transports requiring xray-bridge run under sing-box (which launches bridge)
+            for tr in ("xhttp", "splithttp", "kcp", "mkcp"):
+                srv = Server(protocol=ProxyProtocol.VLESS, transport=tr)
+                self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto"}), EngineType.SINGBOX)
+                self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "xray"}), EngineType.SINGBOX)
 
-    def test_tun_mode_and_preferences(self):
-        srv = Server(protocol=ProxyProtocol.VLESS, transport="tcp")
-        # TUN mode forces sing-box even when xray is selected
-        self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto", "tun_mode": True}), EngineType.SINGBOX)
-        self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "xray", "tun_mode": True}), EngineType.SINGBOX)
-        self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "sing-box", "tun_mode": True}), EngineType.SINGBOX)
+            # Pinned certs also run under sing-box (which launches bridge)
+            srv_pinned = Server(protocol=ProxyProtocol.VLESS, transport="tcp", pinned_peer_cert_sha256="aa:bb:cc")
+            self.assertEqual(em.resolve_engine_for_server(srv_pinned, {"engine": "auto"}), EngineType.SINGBOX)
 
-        srv_xh = Server(protocol=ProxyProtocol.VLESS, transport="xhttp")
-        self.assertEqual(em.resolve_engine_for_server(srv_xh, {"engine": "auto", "tun_mode": True}), EngineType.SINGBOX)
+    def test_fallback_to_xray_when_singbox_unavailable(self):
+        def fake_check(et):
+            if et == EngineType.SINGBOX:
+                return CheckResult(False, "missing")
+            return CheckResult(True, "")
 
-        # Explicit selection respected without TUN
-        self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "xray"}), EngineType.XRAY)
-        self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "sing-box"}), EngineType.SINGBOX)
+        with mock.patch("utils.engines.engine_manager.check_engine", side_effect=fake_check):
+            # Supported protocols fall back to Xray
+            srv_vless = Server(protocol=ProxyProtocol.VLESS, transport="tcp")
+            self.assertEqual(em.resolve_engine_for_server(srv_vless, {"engine": "auto"}), EngineType.XRAY)
 
-        # Fallback to xray when singbox missing
-        with mock.patch.object(SingBoxEngine, "find_binary", return_value=None), \
-             mock.patch.object(XrayEngine, "find_binary", return_value=Path("C:/fake/xray")), \
-             mock.patch.object(XrayEngine, "check_usable", return_value=CheckResult(True, "")):
-            self.assertEqual(em.resolve_engine_for_server(srv, {"engine": "auto"}), EngineType.XRAY)
+            # Sing-box exclusive protocols cannot run on Xray
+            srv_hy2 = Server(protocol=ProxyProtocol.HYSTERIA2)
+            self.assertEqual(em.resolve_engine_for_server(srv_hy2, {"engine": "auto"}), EngineType.SINGBOX)
+            srv_tuic = Server(protocol=ProxyProtocol.TUIC)
+            self.assertEqual(em.resolve_engine_for_server(srv_tuic, {"engine": "auto"}), EngineType.SINGBOX)
 
 
 if __name__ == "__main__":

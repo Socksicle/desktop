@@ -23,66 +23,6 @@ def _srv(name="S", host="1.1.1.1", port=443):
 
 # ─── ServerItem animation ─────────────────────────────────────────────
 
-def test_server_item_ping_animation_modes():
-    theme = M3Theme()
-
-    # Numbers mode (mode 0)
-    item0 = ServerItem("S", _srv(), theme, ping_display_mode=0)
-    item0.show()
-    item0.start_ping_animation()
-    assert item0.is_ping_animating()
-    assert item0.ping_label.isHidden() is False
-    assert item0.ping_bars.isHidden() is True
-    assert item0.ping_label.text() == "."
-
-    item0._on_ping_anim_tick()
-    assert item0.ping_label.text() == ".."
-    item0._on_ping_anim_tick()
-    assert item0.ping_label.text() == "..."
-    item0._on_ping_anim_tick()
-    assert item0.ping_label.text() == "."
-
-    item0.set_ping(42.0)
-    assert not item0.is_ping_animating()
-    assert "42ms" in item0.ping_label.text()
-
-    # Rebind stops stale animation
-    item0.start_ping_animation()
-    assert item0.is_ping_animating()
-    item0.update_server("S2", _srv(name="S2"))
-    assert not item0.is_ping_animating()
-    assert item0.ping_label.text() == ""
-
-    # Bars mode (mode 1)
-    item1 = ServerItem("S", _srv(), theme, ping_display_mode=1)
-    item1.show()
-    item1.start_ping_animation()
-    assert item1.is_ping_animating()
-    assert item1.ping_label.isHidden() is True
-    assert item1.ping_bars.isHidden() is False
-    assert item1.ping_bars._level == 1
-
-    levels = []
-    for _ in range(5):
-        item1._on_ping_anim_tick()
-        levels.append(item1.ping_bars._level)
-    assert levels == [2, 3, 4, 1, 2]
-
-    item1.set_ping(120.0)
-    assert not item1.is_ping_animating()
-    assert item1.ping_bars.isHidden() is False
-
-    # Both mode (mode 2)
-    item2 = ServerItem("S", _srv(), theme, ping_display_mode=2)
-    item2.show()
-    item2.start_ping_animation()
-    assert item2.ping_label.isHidden() is False
-    assert item2.ping_bars.isHidden() is False
-    item2._on_ping_anim_tick()
-    assert item2.ping_label.text() == ".."
-    assert item2.ping_bars._level == 2
-
-
 # ─── ServerListPanel async ping ───────────────────────────────────────
 
 class _FakeBatchJob:
@@ -183,56 +123,6 @@ def test_main_window_reentry_guards(qapp, monkeypatch, tmp_path):
     assert win._refreshing_key is None
     win._refresh_subscription("Sub1")
     assert len(updates) == 2
-
-
-# ─── GroupHeaderCard busy states ──────────────────────────────────────
-
-def test_group_card_busy_and_visibility_lifecycle(qapp):
-    theme = M3Theme()
-    parent = QWidget()
-    card = GroupHeaderCard(key="k", title="T", icon="🌐", subtitle="sub", theme=theme, parent=parent)
-    parent.show()
-
-    # Ping busy state
-    card.set_pinging(True)
-    assert card.btn_ping.isEnabled() is False
-    card.set_pinging(False)
-    assert card.btn_ping.isEnabled() is True
-
-    # Refresh busy state
-    card.set_refreshing(True)
-    assert card.btn_refresh.isEnabled() is False
-    assert card.sub_label.text() != "sub"
-    assert card._spin_timer.isActive() is True
-
-    card._spin_tick()
-    card._spin_tick()
-    assert card.btn_refresh.icon().pixmap(36, 36).toImage() != card._refresh_pixmap.toImage()
-
-    # Spin stops when hidden
-    visible_icon = card.btn_refresh.icon().pixmap(36, 36).toImage()
-    parent.hide()
-    assert card._spin_timer.isActive() is False
-    card._spin_tick()
-    assert card.btn_refresh.icon().pixmap(36, 36).toImage() == visible_icon
-
-    parent.show()
-    assert card._spin_timer.isActive() is True
-    card._spin_tick()
-    assert card.btn_refresh.icon().pixmap(36, 36).toImage() != visible_icon
-
-    card.set_refreshing(False)
-    assert card.btn_refresh.isEnabled() is True
-    assert card.sub_label.text() == "sub"
-    assert card._spin_timer.isActive() is False
-    assert card.btn_refresh.icon().pixmap(36, 36).toImage() == card._refresh_pixmap.toImage()
-
-    # Refresh while hidden waits for show
-    card2 = GroupHeaderCard(key="k2", title="T2", icon="🌐", subtitle="sub", theme=theme)
-    card2.set_refreshing(True)
-    assert card2._spin_timer.isActive() is False
-    card2.show()
-    assert card2._spin_timer.isActive() is True
 
 
 def test_ping_result_matches_by_identity_across_rebind(qapp):

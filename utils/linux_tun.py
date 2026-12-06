@@ -6,7 +6,7 @@
   ``auto_redirect`` (nftables fast path) and kernel-level ``bypass``
   pre-matching for games/torrents/local traffic.
 - Hot node switching, delay probing and the live process list via the
-  built-in Clash API — without restarting the TUN interface.
+  built-in Clash API - without restarting the TUN interface.
 - ``netns`` sandbox mode: sing-box inside a user-owned network namespace
   where TUN needs no root privileges at all.
 """
@@ -89,6 +89,23 @@ def grant_tun_capabilities(binary_path) -> bool:
     if not path.is_file():
         log.warning("grant_tun_capabilities: binary not found: %s", path)
         return False
+
+    appdir = os.environ.get("APPDIR")
+    is_ro_mount = bool(appdir and str(path).startswith(appdir)) or "/tmp/.mount_" in str(path) or not os.access(path, os.W_OK)
+    if is_ro_mount:
+        try:
+            import shutil
+            from .platform_utils import get_config_dir
+            user_bin_dir = get_config_dir() / "bin" / "singbox"
+            user_bin_dir.mkdir(parents=True, exist_ok=True)
+            writable_binary = user_bin_dir / path.name
+            if not writable_binary.is_file() or writable_binary.stat().st_size != path.stat().st_size:
+                shutil.copy2(path, writable_binary)
+                writable_binary.chmod(0o755)
+            path = writable_binary
+        except OSError as e:
+            log.warning("Failed to copy binary to writable location: %s", e)
+
     if has_tun_capabilities(path):
         return True
     pkexec, setcap = _which("pkexec"), _which("setcap")

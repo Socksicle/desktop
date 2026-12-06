@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from utils.i18n import tr
 from utils.icons import set_button_icon
+from ui.theme_qss import set_role
 from ui.tun_toggle_bar import TunToggleBar
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ class HeaderBar(QWidget):
 
         self.row = QFrame()
         self.row.setObjectName("headerRow")
+        set_role(self.row, "header-row")
         outer.addWidget(self.row)
 
         header = QHBoxLayout(self.row)
@@ -39,6 +41,7 @@ class HeaderBar(QWidget):
 
         self.title_label = QLabel("Socksicle")
         self.title_label.setFocusPolicy(Qt.NoFocus)
+        set_role(self.title_label, "header-title")
         header.addWidget(self.title_label, 1)
 
         self.tun_bar = TunToggleBar(theme=self.theme)
@@ -51,6 +54,7 @@ class HeaderBar(QWidget):
         self.close_btn.setFocusPolicy(Qt.NoFocus)
         self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.setToolTip(tr("header.close_tooltip"))
+        set_role(self.close_btn, "header-close-btn")
         self._icon_widgets.append((self.close_btn, "close", 18, "text", "✕"))
         self.close_btn.clicked.connect(self.closeRequested.emit)
         header.addWidget(self.close_btn)
@@ -76,65 +80,14 @@ class HeaderBar(QWidget):
     def set_actions_visible(self, visible: bool):
         pass
 
+    def retranslate_ui(self):
+        self.tun_bar.setToolTip(tr("set.tun"))
+        self.close_btn.setToolTip(tr("header.close_tooltip"))
+
     def apply_theme_fast(self, theme):
         self.theme = theme
-        text_hex = getattr(theme, "on_surface", "#E6E0E9")
-        surface_hex = getattr(theme, "surface", "#141218")
-        self.row.setStyleSheet(f"""
-            QFrame#headerRow {{
-                background-color: {surface_hex};
-                border-top-left-radius: 32px;
-                border-top-right-radius: 32px;
-                border: none;
-            }}
-        """)
-        self.title_label.setStyleSheet(
-            f"color: {text_hex}; font-size: 24px; font-weight: bold; "
-            f"background: transparent; border: none; outline: none;")
 
     def apply_theme(self, theme):
         self.theme = theme
-        text_hex = getattr(theme, "on_surface", "#E6E0E9")
-        surface_hex = getattr(theme, "surface", "#141218")
-        surface_high = getattr(theme, "surface_container_high", "#241F32")
-        surface_el = getattr(theme, "surface_container", surface_high)
-
-        self.row.setStyleSheet(f"""
-            QFrame#headerRow {{
-                background-color: {surface_hex};
-                border-top-left-radius: 32px;
-                border-top-right-radius: 32px;
-                border: none;
-            }}
-        """)
         self.tun_bar.apply_theme(theme)
-        self.title_label.setStyleSheet(
-            f"color: {text_hex}; font-size: 24px; font-weight: bold; "
-            f"background: transparent; border: none; outline: none;")
         self._refresh_icons()
-
-        close_style = f"""
-            QPushButton {{
-                color: {text_hex};
-                background: {surface_el};
-                border-radius: 19px;
-                border: none;
-                font-size: 13px;
-                font-weight: bold;
-                outline: none;
-            }}
-            QPushButton:hover {{
-                background: rgba(255, 80, 80, 0.25);
-                color: #FF8A80;
-                border: none;
-            }}
-            QToolTip {{
-                background-color: {surface_el};
-                color: {text_hex};
-                border: none;
-                border-radius: 8px;
-                padding: 5px 9px;
-                font-size: 11.5px;
-            }}
-        """
-        self.close_btn.setStyleSheet(close_style)

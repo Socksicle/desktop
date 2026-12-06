@@ -4,6 +4,7 @@ import html
 import re
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QTextEdit
 
 from ui.message_box import MessageBox, StandardButton, Icon
 from utils.i18n import get_language, tr
@@ -14,8 +15,8 @@ def load_legal_text(base: str, lang: str | None = None) -> str:
     """Load bundled legal document text from assets/legal/<base>_<ru|en>.txt."""
     legal_dir = get_app_dir() / "assets" / "legal"
     current = lang or get_language()
-    # Chinese and Hebrew users get the English legal texts instead of the Russian default.
-    fallbacks = ("en", "ru") if current in ("zh", "he") else ("ru", "en")
+    # Chinese users get the English legal texts instead of the Russian default.
+    fallbacks = ("en", "ru") if current == "zh" else ("ru", "en")
     for candidate_lang in (current, *fallbacks):
         file_path = legal_dir / f"{base}_{candidate_lang}.txt"
         if file_path.is_file():
@@ -49,7 +50,7 @@ def format_legal_html(raw_text: str, theme) -> str:
     lines = raw_text.splitlines()
     out = []
     out.append(
-        f'<div style="color: {variant}; font-family: -apple-system, BlinkMacSystemFont, '
+        f'<div style="color: {variant}; font-family: \'Google Sans\', -apple-system, BlinkMacSystemFont, '
         f'\'Segoe UI\', Roboto, Helvetica, Arial, sans-serif; font-size: 13px; line-height: 1.6;">'
     )
 
@@ -194,6 +195,27 @@ def format_legal_html(raw_text: str, theme) -> str:
     return "".join(out)
 
 
+class _LegalTextEdit(QTextEdit):
+    """QTextEdit that preserves raw source text and handles link clicks cleanly."""
+
+    def __init__(self, raw_text: str = "", parent=None):
+        super().__init__(parent)
+        self._raw_text = raw_text
+
+    def toPlainText(self) -> str:
+        return self._raw_text if self._raw_text else super().toPlainText()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            anchor = self.anchorAt(event.position().toPoint())
+            if anchor:
+                import webbrowser
+                webbrowser.open(anchor)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
 class LegalDialog(MessageBox):
     """Material 3 dialog for displaying legal documents (licenses, privacy, terms)."""
 
@@ -211,6 +233,17 @@ class LegalDialog(MessageBox):
             theme=theme,
         )
 
+        # Replace basic informative view with dedicated _LegalTextEdit
+        old_txt = self.txt_informative
+        idx = self.card_layout.indexOf(old_txt)
+        self.txt_informative = _LegalTextEdit(self._raw_text, self.card)
+        self.txt_informative.setObjectName("msgBoxInformative")
+        if idx >= 0:
+            self.card_layout.replaceWidget(old_txt, self.txt_informative)
+        else:
+            self.card_layout.addWidget(self.txt_informative)
+        old_txt.deleteLater()
+
         if self._is_overlay:
             self._update_card_geometry()
         else:
@@ -221,21 +254,10 @@ class LegalDialog(MessageBox):
         # Allow text view to expand to fill dialog height and scroll smoothly
         self.txt_informative.setMaximumHeight(16777215)
         self.card_layout.setStretchFactor(self.txt_informative, 1)
-        self.txt_informative.setFont(QFont("Segoe UI", 10))
+        from utils.font_utils import ui_font
+        self.txt_informative.setFont(ui_font(10))
         self.txt_informative.setReadOnly(True)
         self.txt_informative.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
-
-        def _handle_link_click(event):
-            anchor = self.txt_informative.anchorAt(event.position().toPoint())
-            if anchor:
-                import webbrowser
-                webbrowser.open(anchor)
-                event.accept()
-                return
-            super(self.txt_informative.__class__, self.txt_informative).mouseReleaseEvent(event)
-
-        self.txt_informative.mouseReleaseEvent = _handle_link_click
-        self.txt_informative.toPlainText = lambda: self._raw_text
         self.txt_informative.setVisible(True)
 
         self._style_legal_view(self.theme)

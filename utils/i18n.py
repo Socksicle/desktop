@@ -1,10 +1,10 @@
-"""UI strings for Russian, English, Chinese, and Hebrew.
+"""UI strings for Russian, English, and Chinese.
 
-Language is stored as settings["language"] ("ru", "en", "zh" or "he", default "ru")
-and applied at startup before widgets are built; changing it in Settings
-takes effect after restart, like the render backend.
+Language is stored as settings["language"] ("ru", "en" or "zh", default "ru")
+and applied at startup; changing it in Settings updates the active catalog
+immediately and triggers ``retranslate_ui()`` across open screens.
 """
-from . import i18n_en, i18n_he, i18n_ru, i18n_zh
+from . import i18n_en, i18n_ru, i18n_zh
 
 SUPPORTED_LANGUAGES = ("ru", "en", "zh")
 DEFAULT_LANGUAGE = "ru"
@@ -30,9 +30,9 @@ def get_language() -> str:
 
 
 def _lookup(key: str):
-    """Raw catalog value: active language first, then fallbacks (zh/he → en → ru)."""
+    """Raw catalog value: active language first, then fallbacks (zh → en → ru)."""
     langs = [_current]
-    if _current in ("zh", "he"):
+    if _current == "zh":
         # Untranslated strings are better shown in English than in Russian.
         langs.append("en")
     if _current != DEFAULT_LANGUAGE:
@@ -45,7 +45,7 @@ def _lookup(key: str):
 
 
 def tr(key: str) -> str:
-    """Translated string for the active language (zh/he falls back to English, then Russian)."""
+    """Translated string for the active language (zh falls back to English, then Russian)."""
     value = _lookup(key)
     return value if isinstance(value, str) else key
 

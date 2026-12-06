@@ -162,7 +162,8 @@ class TunToggleBar(QWidget):
         painter.setBrush(QBrush(ind_color))
         painter.drawRoundedRect(QRectF(self._indicator_x, pad_v, tw, ind_h), ind_r, ind_r)
 
-        font = QFont("Segoe UI")
+        from utils.font_utils import ui_font
+        font = ui_font()
         font.setPixelSize(10)
 
         # Tab 0: "Выкл"

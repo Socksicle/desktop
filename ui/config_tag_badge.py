@@ -117,6 +117,44 @@ def build_badge_texts(server) -> Tuple[str, str]:
             exp.append(f"UDP:{port}")
         return "TUIC", " · ".join(exp)
 
+    if proto_val == "socks":
+        ver = (getattr(server, "method", "5") or "5").upper()
+        label = f"SOCKS{ver}" if ver in ("4", "4A", "5") else "SOCKS5"
+        exp = [label]
+        if getattr(server, "username", "") or getattr(server, "password", ""):
+            exp.append("Auth")
+        if port:
+            exp.append(f"TCP:{port}")
+        return label, " · ".join(exp)
+
+    if proto_val == "http":
+        is_tls = (getattr(server, "security", "none") or "none").lower() == "tls"
+        label = "HTTPS" if is_tls else "HTTP"
+        exp = [label]
+        if is_tls:
+            exp.append("TLS")
+        if getattr(server, "username", "") or getattr(server, "password", ""):
+            exp.append("Auth")
+        if port:
+            exp.append(f"TCP:{port}")
+        return label, " · ".join(exp)
+
+    if proto_val == "ssh":
+        exp = ["SSH"]
+        if getattr(server, "private_key", ""):
+            exp.append("Key")
+        elif getattr(server, "password", ""):
+            exp.append("Auth")
+        if port:
+            exp.append(f"TCP:{port}")
+        return "SSH", " · ".join(exp)
+
+    if proto_val == "anytls":
+        exp = ["ANYTLS", "TLS"]
+        if port:
+            exp.append(f"TCP:{port}")
+        return "ANYTLS", " · ".join(exp)
+
     # Shadowsocks: always TCP; distinguishing modules are the SIP003 plugin
     # and the cipher method (canonical lowercase, as it appears in links).
     plugin_raw = (getattr(server, "plugin", "") or "").strip()

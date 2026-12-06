@@ -14,13 +14,14 @@ import logging
 import threading
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal, Slot, QThreadPool, QRunnable
+from PySide6.QtCore import QObject, QTimer, Signal, Slot, QThread, QThreadPool, QRunnable
 
 from .geo_utils import fetch_ip_info_via_proxy
 from .i18n import tr
 from .ping import socks5_proxy_ready, ProxyPingJob, parse_ping_url, DEFAULT_PING_TIMEOUT
 from .engines.engine_manager import get_current_engine
 from .engines.base import DEFAULT_LOCAL_PORT, check_local_port
+from .lan_utils import DEFAULT_LAN_PORT
 from .engines.singbox_config import (
     MUX_DEFAULT_PROTOCOL,
     MUX_MAX_CONNECTIONS_DEFAULT,
@@ -58,6 +59,18 @@ class _AsyncProbeJob(QRunnable):
         self.manager.asyncProbeFinished.emit(self.gen, ready)
 
 
+class _WorkerJob(QRunnable):
+    """Run a short-lived background manager task in QThreadPool."""
+
+    def __init__(self, fn, *args):
+        super().__init__()
+        self._fn = fn
+        self._args = args
+
+    def run(self):
+        self._fn(*self._args)
+
+
 class ConnectionManager(QObject):
     statusChanged = Signal(str, bool)      # message, is_error
     connectionStateChanged = Signal(bool)  # connected
@@ -65,9 +78,8 @@ class ConnectionManager(QObject):
     geoInfoReady = Signal(dict)            # {ip, flag} after connect
     geoError = Signal(str)                 # reason when geo lookup failed
     pingResultReady = Signal(object)       # active ping in ms (None on error)
+    trafficUpdated = Signal(int, int)      # (up_bps, down_bps)
     asyncProbeFinished = Signal(int, bool)  # (generation, ready) from probe thread
-    startProbeRequested = Signal()         # cross-thread (re)start of probing
-    stopTimersRequested = Signal()         # cross-thread probe/ping timer stop
     killSwitchFailed = Signal(str)         # reason; connection must be stopped
 
     def __init__(self, settings=None):
@@ -78,8 +90,10 @@ class ConnectionManager(QObject):
         self.current_geo = None
         self.kill_switch_enabled = False
         self._generation = 0
+        self._cancel_event = threading.Event()
         self._geo_last_attempt = 0.0
         self._probing_in_flight = False
+        self._traffic_monitor = None
         self._last_connected_server = None
         self._auto_reconnect_attempts = 0
         self.MAX_AUTO_RECONNECTS = 3
@@ -105,11 +119,23 @@ class ConnectionManager(QObject):
         self._engine.connectionStateChanged.connect(self._on_connection_state_changed)
         self._engine.logUpdated.connect(self.logUpdated)
         # Auto-connection delivers across threads (queued) and directly
-        # within the GUI thread — replaces the QMetaObject.invokeMethod calls.
+        # within the GUI thread - replaces the QMetaObject.invokeMethod calls.
         self.asyncProbeFinished.connect(self._on_async_probe_result)
-        self.startProbeRequested.connect(self._start_probe)
-        self.stopTimersRequested.connect(self._stop_timers)
         self.apply_settings()
+
+    def _rotate_cancel_token(self) -> tuple[int, threading.Event]:
+        """Cancel any in-flight tasks for the current generation and advance to the next."""
+        self._cancel_event.set()
+        self._generation += 1
+        self._cancel_event = threading.Event()
+        return self._generation, self._cancel_event
+
+    def _run_on_owner_thread(self, fn):
+        """Invoke *fn* synchronously on the owner thread, or marshal via QTimer."""
+        if QThread.currentThread() == self.thread():
+            fn()
+        else:
+            QTimer.singleShot(0, self, fn)
 
     @property
     def engine(self):
@@ -147,10 +173,12 @@ class ConnectionManager(QObject):
             self._engine.custom_dns = custom_dns
         if hasattr(self._engine, "hy2_insecure"):
             self._engine.hy2_insecure = bool(self._settings.get("hy2_insecure", False))
-        if hasattr(self._engine, "block_udp"):
-            self._engine.block_udp = bool(self._settings.get("block_udp", False))
         if hasattr(self._engine, "bypass_lan"):
             self._engine.bypass_lan = bool(self._settings.get("bypass_lan", True))
+        if hasattr(self._engine, "bypass_torrents"):
+            self._engine.bypass_torrents = bool(self._settings.get("bypass_torrents", False))
+        if hasattr(self._engine, "routing_rules"):
+            self._engine.routing_rules = self._settings.get("routing_rules", [])
         if hasattr(self._engine, "tls_fragment"):
             self._engine.tls_fragment = bool(self._settings.get("tls_fragment", False))
         if hasattr(self._engine, "mux_enabled"):
@@ -159,7 +187,19 @@ class ConnectionManager(QObject):
                 "mux_protocol", MUX_DEFAULT_PROTOCOL)
             self._engine.mux_max_connections = self._settings.get(
                 "mux_max_connections", MUX_MAX_CONNECTIONS_DEFAULT)
-        self.kill_switch_enabled = bool(self._settings.get("killswitch", False))
+        if hasattr(self._engine, "lan_enabled"):
+            self._engine.lan_enabled = bool(self._settings.get("lan_enabled", False))
+            raw_lan_port = self._settings.get("lan_port", DEFAULT_LAN_PORT)
+            try:
+                self._engine.lan_port = check_local_port(raw_lan_port)
+            except (TypeError, ValueError, OverflowError):
+                log.warning("Invalid LAN port %r in settings; falling back to %s",
+                            raw_lan_port, DEFAULT_LAN_PORT)
+                self._engine.lan_port = DEFAULT_LAN_PORT
+            self._engine.lan_auth_enabled = bool(self._settings.get("lan_auth_enabled", False))
+            self._engine.lan_username = str(self._settings.get("lan_username", "") or "")
+            self._engine.lan_password = str(self._settings.get("lan_password", "") or "")
+        self.kill_switch_enabled = False
         engine_val = self._settings.get("engine", "auto")
         if tun_mode:
             from .engines.base import EngineType
@@ -209,9 +249,11 @@ class ConnectionManager(QObject):
         # the active engine before (or independently of) a switch; without
         # this carry-over a dropped engine takes custom_dns and the toggles
         # with it and the replacement silently falls back to defaults.
-        for attr in ("custom_dns", "hy2_insecure", "block_udp", "tun_mode",
-                     "bypass_lan", "tls_fragment", "mux_enabled", "mux_protocol",
-                     "mux_max_connections"):
+        for attr in ("custom_dns", "hy2_insecure", "tun_mode",
+                     "bypass_lan", "bypass_torrents", "tls_fragment", "mux_enabled", "mux_protocol",
+                     "mux_max_connections", "routing_rules",
+                     "lan_enabled", "lan_port", "lan_auth_enabled",
+                     "lan_username", "lan_password"):
             if hasattr(old, attr) and hasattr(engine, attr):
                 setattr(engine, attr, getattr(old, attr))
         if hasattr(self._engine, "set_available_servers") and hasattr(self, "_available_servers"):
@@ -257,15 +299,18 @@ class ConnectionManager(QObject):
                     self.statusChanged.emit("Started", False)
                     if getattr(self, "kill_switch_enabled", False) and getattr(server, "host", ""):
                         gen = self._generation
+                        cancel_ev = self._cancel_event
                         host = server.host
                         port = getattr(server, "port", 443)
-                        threading.Thread(target=self._enable_killswitch_async,
-                                         args=(gen, host, port),
-                                         daemon=True, name="KillSwitchEnable").start()
+                        QThreadPool.globalInstance().start(
+                            _WorkerJob(self._enable_killswitch_async, gen, host, port, cancel_ev)
+                        )
                     self.current_geo = None
                     self._geo_last_attempt = time.monotonic()
                     self._update_ping()
-                    threading.Thread(target=self._fetch_geo, daemon=True).start()
+                    QThreadPool.globalInstance().start(
+                        _WorkerJob(self._fetch_geo, self._generation, self._cancel_event)
+                    )
                     return True
                 log.info("Hot-switch failed, falling back to full reconnect")
 
@@ -288,10 +333,10 @@ class ConnectionManager(QObject):
                 self._engine.tun_mode = bool(tun_mode)
             if hasattr(self._engine, "hy2_insecure"):
                 self._engine.hy2_insecure = bool(self._settings.get("hy2_insecure", False))
-            if hasattr(self._engine, "block_udp"):
-                self._engine.block_udp = bool(self._settings.get("block_udp", False))
             if hasattr(self._engine, "bypass_lan"):
                 self._engine.bypass_lan = bool(self._settings.get("bypass_lan", True))
+            if hasattr(self._engine, "bypass_torrents"):
+                self._engine.bypass_torrents = bool(self._settings.get("bypass_torrents", False))
             if hasattr(self._engine, "tls_fragment"):
                 self._engine.tls_fragment = bool(self._settings.get("tls_fragment", False))
             if hasattr(self._engine, "mux_enabled"):
@@ -305,8 +350,7 @@ class ConnectionManager(QObject):
             self.is_connecting = True
             self.current_geo = None
             self._tun_retries = 1
-            self._generation += 1
-            curr_gen = self._generation
+            curr_gen, _ = self._rotate_cancel_token()
 
             engine = self._engine
             if engine.start(server):
@@ -316,7 +360,7 @@ class ConnectionManager(QObject):
                     # "Disconnected" first, which would otherwise leave the
                     # button stuck in the idle state during the handshake.
                     self.statusChanged.emit(tr("status.connecting"), False)
-                    self.startProbeRequested.emit()
+                    self._run_on_owner_thread(self._start_probe)
                     return True
                 else:
                     # switch_engine() may have replaced self._engine while
@@ -342,6 +386,34 @@ class ConnectionManager(QObject):
     def _stop_timers(self):
         self.probe_timer.stop()
         self.ping_timer.stop()
+        self._stop_traffic_monitor()
+
+    def _start_traffic_monitor(self):
+        self._stop_traffic_monitor()
+        get_api = getattr(self._engine, "get_clash_api_info", None)
+        api_info = get_api() if callable(get_api) else None
+        if not api_info:
+            return
+        port, secret = api_info
+        from .clash_traffic import ClashTrafficMonitor
+        gen = self._generation
+        monitor = ClashTrafficMonitor(
+            port,
+            secret,
+            lambda up, down, g=gen: self._emit_traffic(g, up, down),
+        )
+        self._traffic_monitor = monitor
+        monitor.start()
+
+    def _stop_traffic_monitor(self):
+        monitor = self._traffic_monitor
+        self._traffic_monitor = None
+        if monitor is not None:
+            monitor.stop()
+
+    def _emit_traffic(self, gen: int, up: int, down: int):
+        if gen == self._generation and self.state == CONNECTED:
+            self.trafficUpdated.emit(up, down)
 
     def _disable_killswitch(self):
         try:
@@ -354,11 +426,11 @@ class ConnectionManager(QObject):
         """Disconnect at any stage: failed start, crash, or mid-connect."""
         self._probing_in_flight = False
         self._disable_killswitch()
-        self.stopTimersRequested.emit()
+        self._run_on_owner_thread(self._stop_timers)
         self.state = DISCONNECTED
         self.is_connecting = False
         self.current_geo = None
-        self._generation += 1
+        self._rotate_cancel_token()
         self._engine.disconnect_from_server()
 
     def _probe(self):
@@ -401,18 +473,24 @@ class ConnectionManager(QObject):
             # of milliseconds - keep it off the GUI thread so the hero
             # animation never stalls at the connect moment.
             gen = self._generation
+            cancel_ev = self._cancel_event
             host = self.current_server.host
             port = self.current_server.port
-            threading.Thread(target=self._enable_killswitch_async,
-                             args=(gen, host, port),
-                             daemon=True, name="KillSwitchEnable").start()
+            QThreadPool.globalInstance().start(
+                _WorkerJob(self._enable_killswitch_async, gen, host, port, cancel_ev)
+            )
         self.ping_timer.start()
+        self._start_traffic_monitor()
         self._geo_last_attempt = time.monotonic()
         self._update_ping()
-        threading.Thread(target=self._fetch_geo, daemon=True).start()
+        QThreadPool.globalInstance().start(
+            _WorkerJob(self._fetch_geo, self._generation, self._cancel_event)
+        )
 
-    def _enable_killswitch_async(self, gen: int, host, port):
+    def _enable_killswitch_async(self, gen: int, host, port, cancel_event=None):
         if self.state != CONNECTED or gen != self._generation:
+            return
+        if cancel_event is not None and cancel_event.is_set():
             return
         manager = None
         was_active = False
@@ -444,10 +522,10 @@ class ConnectionManager(QObject):
     def _fail(self, msg):
         self._probing_in_flight = False
         self._disable_killswitch()
-        self.probe_timer.stop()
-        self.ping_timer.stop()
+        self._run_on_owner_thread(self._stop_timers)
         self.state = DISCONNECTED
         self.is_connecting = False
+        self._rotate_cancel_token()
         self._engine.teardown()
         self.statusChanged.emit(msg, True)
 
@@ -455,10 +533,11 @@ class ConnectionManager(QObject):
         self._probing_in_flight = False
         if self.state == CONNECTING:
             self._disable_killswitch()
-            self.probe_timer.stop()
+            self._run_on_owner_thread(self._stop_timers)
             self._engine.teardown()
             self.state = DISCONNECTED
             self.is_connecting = False
+            self._rotate_cancel_token()
             code = self._engine.last_exit_code
             if code is not None:
                 msg_fn = getattr(self._engine, 'exit_message', None)
@@ -470,10 +549,11 @@ class ConnectionManager(QObject):
             else:
                 self.statusChanged.emit(tr("status.error"), True)
         elif self.state == CONNECTED:
-            self.ping_timer.stop()
+            self._run_on_owner_thread(self._stop_timers)
             last_server = self._last_connected_server
             self._engine.teardown()
             self.state = DISCONNECTED
+            self._rotate_cancel_token()
             if last_server and self._auto_reconnect_attempts < self.MAX_AUTO_RECONNECTS:
                 self._auto_reconnect_attempts += 1
                 self.is_connecting = True
@@ -499,10 +579,10 @@ class ConnectionManager(QObject):
                 pass
             else:
                 self._disable_killswitch()
-                self.probe_timer.stop()
-                self.ping_timer.stop()
+                self._run_on_owner_thread(self._stop_timers)
                 self.state = DISCONNECTED
                 self.is_connecting = False
+                self._rotate_cancel_token()
                 self._engine.teardown()
                 self._maybe_retry_tun_adapter()
         self.statusChanged.emit(msg, err)
@@ -534,25 +614,26 @@ class ConnectionManager(QObject):
             return
         self.toggle(server, True)
 
-    def _fetch_geo(self):
-        gen = self._generation
+    def _fetch_geo(self, gen=None, cancel_event=None):
+        if gen is None:
+            gen = self._generation
+        if cancel_event is None:
+            cancel_event = self._cancel_event
         for _ in range(GEO_RETRY_ATTEMPTS):
-            if self.state != CONNECTED or gen != self._generation:
+            if self.state != CONNECTED or gen != self._generation or cancel_event.is_set():
                 return
             info = fetch_ip_info_via_proxy(self.local_port)
             if info:
-                if self.state == CONNECTED and gen == self._generation:
+                if self.state == CONNECTED and gen == self._generation and not cancel_event.is_set():
                     self.current_geo = info
                     try:
                         self.geoInfoReady.emit(info)
                     except (RuntimeError, ReferenceError):
                         return
                 return
-            for _ in range(int(GEO_RETRY_PAUSE_S * 10)):
-                if self.state != CONNECTED or gen != self._generation:
-                    return
-                time.sleep(0.1)
-        if self.state == CONNECTED and gen == self._generation:
+            if cancel_event.wait(timeout=GEO_RETRY_PAUSE_S):
+                return
+        if self.state == CONNECTED and gen == self._generation and not cancel_event.is_set():
             try:
                 self.geoError.emit("geo unavailable")
             except (RuntimeError, ReferenceError):
@@ -562,6 +643,7 @@ class ConnectionManager(QObject):
         if not self.is_connected:
             return
         gen = self._generation
+        cancel_ev = self._cancel_event
         timeout = float(self._settings.get("ping_timeout", DEFAULT_PING_TIMEOUT))
         url = self._settings.get("ping_url") or None
         try:
@@ -575,7 +657,8 @@ class ConnectionManager(QObject):
             lambda ms, gen=gen: self._on_ping_result(gen, ms),
             method="http_head",
             timeout=timeout,
-            url=url))
+            url=url,
+            cancel_event=cancel_ev))
 
     def _on_ping_result(self, gen, ms):
         """Forward a ping result, dropping results from older connections."""

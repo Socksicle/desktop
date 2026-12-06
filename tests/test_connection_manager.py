@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 import pytest
 
-from utils.engines.base import EngineType, DEFAULT_LOCAL_PORT
+from utils.engines.base import EngineType, DEFAULT_LOCAL_PORT, CheckResult
 from utils.engines.xray_engine import XrayEngine
 from utils.engines.engine_manager import get_engine
 from utils.ping import ProxyPingJob, PING_PROBE_HOST
@@ -88,24 +88,11 @@ class ConnectionManagerApplySettingsTest(unittest.TestCase):
         mgr_xray.apply_settings({"hy2_insecure": True})
         self.assertFalse(hasattr(mgr_xray.engine, "hy2_insecure"))
 
-        # block_udp on sing-box & xray
-        for e_key in ("sing-box", "xray"):
-            mgr = ConnectionManager({"engine": e_key})
-            try:
-                mgr.apply_settings({"block_udp": True})
-                self.assertTrue(mgr.engine.block_udp)
-                mgr.apply_settings({"block_udp": False})
-                self.assertFalse(mgr.engine.block_udp)
-            finally:
-                mgr.apply_settings({"block_udp": False})
-
-        # killswitch toggle
+        # killswitch permanently disabled
         mgr_ks = ConnectionManager({"killswitch": True})
-        self.assertTrue(mgr_ks.kill_switch_enabled)
-        mgr_ks.apply_settings({"killswitch": False})
         self.assertFalse(mgr_ks.kill_switch_enabled)
         mgr_ks.apply_settings({"killswitch": True})
-        self.assertTrue(mgr_ks.kill_switch_enabled)
+        self.assertFalse(mgr_ks.kill_switch_enabled)
 
         # tunnel options (fragment, mux)
         try:
@@ -123,7 +110,7 @@ class ConnectionManagerSwitchEngineTest(unittest.TestCase):
     def setUp(self):
         for et in (EngineType.SINGBOX, EngineType.XRAY):
             eng = get_engine(et)
-            for attr, val in (("custom_dns", None), ("block_udp", False), ("tun_mode", False), ("hy2_insecure", False), ("tls_fragment", False), ("mux_enabled", False)):
+            for attr, val in (("custom_dns", None), ("tun_mode", False), ("hy2_insecure", False), ("tls_fragment", False), ("mux_enabled", False)):
                 if hasattr(eng, attr):
                     setattr(eng, attr, val)
 
@@ -148,10 +135,9 @@ class ConnectionManagerSwitchEngineTest(unittest.TestCase):
 
         # Carries engine settings
         mgr3 = ConnectionManager()
-        mgr3.apply_settings({"custom_dns": "https://dns.quad9.net/dns-query", "block_udp": True})
+        mgr3.apply_settings({"custom_dns": "https://dns.quad9.net/dns-query", "tun_mode": True})
         mgr3.switch_engine(get_engine(EngineType.XRAY))
         self.assertEqual(mgr3.engine.custom_dns, "https://dns.quad9.net/dns-query")
-        self.assertTrue(mgr3.engine.block_udp)
 
         # Handles disconnect type error and runtime error safely
         fake_old = mock.Mock()
@@ -198,7 +184,7 @@ class ConnectionManagerToggleTest(unittest.TestCase):
     def setUp(self):
         for et in (EngineType.SINGBOX, EngineType.XRAY):
             eng = get_engine(et)
-            for attr, val in (("custom_dns", None), ("block_udp", False), ("tun_mode", False), ("hy2_insecure", False), ("tls_fragment", False), ("mux_enabled", False)):
+            for attr, val in (("custom_dns", None), ("tun_mode", False), ("hy2_insecure", False), ("tls_fragment", False), ("mux_enabled", False)):
                 if hasattr(eng, attr):
                     setattr(eng, attr, val)
 
@@ -265,12 +251,14 @@ class ConnectionManagerToggleTest(unittest.TestCase):
             self.assertFalse(mgr.probe_timer.isActive())
             self.assertFalse(mgr.ping_timer.isActive())
 
-        # Auto-switch keeps custom DNS
+        # Auto-switch keeps custom DNS on fallback to Xray
         DNS_URL = "https://dns.quad9.net/dns-query"
         mgr_as = ConnectionManager({"custom_dns": DNS_URL})
         server_xhttp = SimpleNamespace(host="1.2.3.4", port=443, password="pw", transport="xhttp")
         xray = get_engine(EngineType.XRAY)
-        with mock.patch.object(xray, "start", return_value=True):
+        with mock.patch("utils.engines.engine_manager.check_engine",
+                        side_effect=lambda et: CheckResult(False, "") if et == EngineType.SINGBOX else CheckResult(True, "")), \
+             mock.patch.object(xray, "start", return_value=True):
             self.assertTrue(mgr_as.toggle(server_xhttp, connect=True))
             self.assertIs(mgr_as.engine, xray)
             self.assertEqual(xray.custom_dns, DNS_URL)
@@ -502,6 +490,29 @@ def test_process_stopped_killswitch_handling(qapp):
         mgr._handle_process_stopped()
         mock_ks.disable.assert_called_once()
     assert mgr.state == DISCONNECTED
+
+
+def test_disconnect_cancels_inflight_geo_and_ping_token(qapp):
+    mgr = ConnectionManager()
+    mgr.state = CONNECTED
+    gen = mgr._generation
+    token = mgr._cancel_event
+    assert not token.is_set()
+
+    called = []
+    job = ProxyPingJob("example.com", 1080, lambda ms: called.append(ms), cancel_event=token)
+
+    with mock.patch.object(mgr._engine, "disconnect_from_server"):
+        mgr.disconnect()
+
+    assert token.is_set()
+    assert mgr._generation == gen + 1
+    assert mgr._cancel_event is not token
+
+    with mock.patch("utils.ping.ping_via_socks5") as mock_ping:
+        job.run()
+        mock_ping.assert_not_called()
+    assert called == []
 
 
 if __name__ == "__main__":

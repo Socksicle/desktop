@@ -250,7 +250,7 @@ def _read_http_response(sock, timeout=10):
 def fetch_ip_info_via_proxy(proxy_port, timeout=10):
     """Fetch public IP info through SOCKS5 proxy using socksocket directly."""
     url_host = "ip-api.com"
-    url_path = "/json/?fields=status,countryCode,query"
+    url_path = "/json/?fields=status,country,countryCode,city,query"
     log.info("Fetching IP via proxy on port %s...", proxy_port)
 
     import socket
@@ -281,7 +281,9 @@ def fetch_ip_info_via_proxy(proxy_port, timeout=10):
             log.info("Success: %s", data.get('query'))
             return {
                 "ip": data.get("query"),
-                "flag": get_flag_emoji(data.get("countryCode"))
+                "flag": get_flag_emoji(data.get("countryCode")),
+                "country": data.get("country", ""),
+                "city": data.get("city", ""),
             }
         log.debug("Geo lookup returned status %r", data.get("status"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
